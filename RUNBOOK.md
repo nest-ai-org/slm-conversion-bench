@@ -282,7 +282,8 @@ using a Tinker adapter in the registered run is recorded in `prereg/DEVIATIONS.m
 uv venv .venv-tinker --python 3.12
 uv pip install --python .venv-tinker/bin/python -r env/tinker/requirements.lock -e ".[test]"
 TINKER_API_KEY=... bench train --cluster <c> --on tinker
-modal volume put slm-bench-adapters train/adapters/<c>/adapter /<adapter_sha256>   # the command it prints
+# serving on RunPod (config.yaml has a `runpod` section): `bench serve --on runpod up` uploads it, as it prints
+# serving on Modal: modal volume put slm-bench-adapters train/adapters/<c>/adapter /<adapter_sha256>
 ```
 
 - Settings besides config.yaml's `train` section: `configs/train-tinker.yaml`.

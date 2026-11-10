@@ -522,3 +522,54 @@ def test_a_run_cut_short_is_a_probe_kept_apart_and_never_registered(tmp_path, mo
     save(config, full)
     assert train(full, settings(tmp_path)) == 0 and (adapters / "c0" / "manifest.json").is_file()
     assert train(config_path, settings(tmp_path)) == 0 and "nothing was trained" in capsys.readouterr().out
+
+
+def test_the_installed_cookbook_converts_a_qwen3_lora_into_the_adapter_check_adapter_accepts(tmp_path):
+    """The real export path (tinker-cookbook's weights.build_lora_adapter, as installed by env/tinker) on a tiny
+    Qwen3 from the HF cache and Tinker-style LoRA tensors: the PEFT adapter it writes passes check_adapter at
+    config.yaml's rank, alpha and seven modules, and another alpha is refused. Skipped without env/tinker or the
+    cached tiny model (no network)."""
+    pytest.importorskip("tinker_cookbook")
+    torch = pytest.importorskip("torch")
+    from huggingface_hub import snapshot_download
+    from safetensors.torch import load_file, save_file
+    from tinker_cookbook import weights
+
+    try:
+        base = snapshot_download("trl-internal-testing/tiny-Qwen3ForCausalLM", local_files_only=True)
+    except Exception:  # noqa: BLE001 (not cached: this test never downloads)
+        pytest.skip("trl-internal-testing/tiny-Qwen3ForCausalLM is not in the HF cache")
+    config = json.loads((Path(base) / "config.json").read_text())
+    hidden, inter = config["hidden_size"], config["intermediate_size"]
+    head = config.get("head_dim") or hidden // config["num_attention_heads"]
+    q, kv = config["num_attention_heads"] * head, config["num_key_value_heads"] * head
+    shapes = {"self_attn.q_proj": (hidden, q), "self_attn.k_proj": (hidden, kv), "self_attn.v_proj": (hidden, kv),
+              "self_attn.o_proj": (q, hidden), "mlp.gate_proj": (hidden, inter), "mlp.up_proj": (hidden, inter),
+              "mlp.down_proj": (inter, hidden)}
+    lora = yaml.safe_load((paths.ROOT / "config.yaml").read_text())["train"]["lora"]
+    plan = {"base": {"repo": "Qwen/Qwen3-8B", "revision": "0" * 40}, "hyperparameters": {"lora": lora}}
+
+    def convert(alpha):
+        raw, out = tmp_path / f"raw-{alpha}", tmp_path / f"adapter-{alpha}"
+        raw.mkdir()
+        tensors = {}
+        for layer in range(config["num_hidden_layers"]):
+            for module, (fan_in, fan_out) in shapes.items():
+                key = f"base_model.model.model.layers.{layer}.{module}"
+                tensors[f"{key}.lora_A.weight"] = torch.randn(lora["r"], fan_in)
+                tensors[f"{key}.lora_B.weight"] = torch.randn(fan_out, lora["r"])
+        save_file(tensors, str(raw / "adapter_model.safetensors"))
+        (raw / "adapter_config.json").write_text(json.dumps({"r": lora["r"], "lora_alpha": alpha}))
+        weights.build_lora_adapter(base_model=base, adapter_path=str(raw), output_path=str(out))
+        return out
+
+    out = convert(lora["alpha"])
+    trained = tt.check_adapter(out, plan, "tinker://run/external_weights/x")
+    assert trained["target_modules"] == sorted(lora["target_modules"]) and trained["r"] == lora["r"]
+    written = json.loads((out / "adapter_config.json").read_text())
+    assert (written["peft_type"], written["base_model_name_or_path"], written["revision"]) == (
+        "LORA", "Qwen/Qwen3-8B", "0" * 40)
+    assert "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight" in load_file(
+        str(out / "adapter_model.safetensors"))
+    with pytest.raises(TrainError, match="not installed"):
+        tt.check_adapter(convert(lora["alpha"] // 2), plan, "tinker://run/external_weights/x")
