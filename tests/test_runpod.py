@@ -3,6 +3,7 @@ terminate, volumes, the catalog's choice of data center, retries and errors), th
 the serving pod (`bench serve --on runpod up`), the load test and P-4's reference on pods, and the config
 patch, with every pod's shell run on this machine (tests/fixtures/fake_runpod.py). No network."""
 import copy
+import hashlib
 import importlib.util
 import json
 import re
@@ -882,6 +883,130 @@ def test_training_time_reads_tinker_manifests_when_training_on_tinker(tmp_path, 
     assert measured["evidence"]["projected_train_hours"] == 1.0
     assert check_training_time(config, "modal")["status"] == PENDING
     assert "bench train --on modal" in check_training_time(config, "modal")["evidence"]["needs"]
+
+
+def test_training_time_reads_runpod_manifests_on_train_gpu_when_training_on_runpod(tmp_path, monkeypatch):
+    from bench.preflight import PASS, PENDING, check_training_time
+    from test_preflight import count_tokens, trained
+
+    _, _, config = make_s5_repo(tmp_path, monkeypatch)
+    count_tokens(monkeypatch, {"c0": 90_000, "c1": 100})
+    pending = check_training_time(config, "runpod")
+    assert pending["status"] == PENDING and "trained on RunPod on this base and GPU (bench train --on runpod)" in \
+        pending["evidence"]["needs"]
+    trained("c1", config, where="runpod", gpu=config["train"]["gpu"], tokens_per_second=25.0)
+    measured = check_training_time(config, "runpod")
+    assert measured["status"] == PASS and measured["evidence"]["backend"] == "runpod"
+    assert measured["evidence"]["projected_train_hours"] == 2.0
+
+
+def train_job(files, rc=0):
+    """What runpod_apps.job train leaves: the adapter on the volume at its sha256, and its result."""
+    def run(shell, name, command):
+        spec_path, out_path = re.search(r"job train (\S+) (\S+)", command).groups()
+        spec = json.loads(shell.local(spec_path).read_text())
+        raw = shell.local(spec["dataset"]).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == spec["plan"]["dataset"]["sha256"]  # what the job checks
+        if rc:
+            return rc
+        staged = shell.local("/runpod-volume/staged")
+        staged.mkdir(parents=True)
+        for rel_name, content in files.items():
+            (staged / rel_name).write_bytes(content)
+        sha = facts.sha256_dir(staged)
+        shell.local("/runpod-volume/adapters").mkdir(exist_ok=True)  # BOOTSTRAP makes it in a pod
+        staged.rename(shell.local(f"/runpod-volume/adapters/{sha}"))
+        shell.local(out_path).write_text(json.dumps({
+            "sha256": sha, "stats": {"device": "cuda", "train_seconds": 90.0, "tokens_per_second": 1234.5},
+            "function_seconds": 120.0, "observed_gpus": ["NVIDIA A100 80GB PCIe"],
+            "versions": {"torch": "2.14.1", "transformers": "5.18.0", "peft": "0.21.1", "trl": "1.14.1"},
+            "started_at": "2026-11-10T01:00:00+00:00", "finished_at": "2026-11-10T01:02:00+00:00"}))
+        return 0
+    return run
+
+
+def test_training_on_runpod_trains_on_a_gpu_pod_and_bills_the_pods_seconds(runpod_repo, monkeypatch):
+    from bench import train
+
+    world = runpod_repo
+    rserve.setup(world.provider())
+    prechecked = []
+    monkeypatch.setattr(train, "precheck", lambda plan, rows: prechecked.append(len(rows)))
+    files = {"adapter_config.json": b'{"r": 8}', "adapter_model.safetensors": b"weights"}
+    world.jobs["train"] = train_job(files)
+    result = train.train_cluster(str(world.config_path), "c1", "runpod")
+    assert prechecked == [4]  # the template checks ran here, before any GPU
+    adapter = paths.ROOT / "train" / "adapters" / "c1" / "adapter"
+    assert {p.name: p.read_bytes() for p in adapter.iterdir()} == files
+    manifest = json.loads(result["manifest"].read_text())
+    price = world.config["modal"]["gpu_prices"]["usd_per_s"][world.config["train"]["gpu"]]
+    assert (manifest["where"], manifest["gpu"], manifest["price_usd_per_s"]) == ("runpod", "A100-80GB", price)
+    assert manifest["gpu_seconds"] > 0 and manifest["cost_usd"] == round(manifest["gpu_seconds"] * price, 4)
+    assert manifest["adapter_sha256"] == facts.sha256_dir(adapter) and manifest["base"] == TINY
+    assert manifest["stats"]["tokens_per_second"] == 1234.5 and manifest["stats"]["function_seconds"] == 120.0
+    assert manifest["stats"]["observed_gpus"] == ["NVIDIA A100 80GB PCIe"] and manifest["code_archive_sha256"]
+    assert (manifest["started_at"], manifest["finished_at"]) == ("2026-11-10T01:00:00+00:00", "2026-11-10T01:02:00+00:00")
+    body, = world.fake.created("train")
+    assert body["gpu"]["id"] == "NVIDIA A100 80GB PCIe" and body["image"] == "nvidia/cuda:13.0.3-devel-ubuntu24.04"
+    # the pod outlives runpod.max_pod_hours.job when train.timeout_s asks more: an hour over it
+    assert body["env"]["BENCH_DEADLINE_S"] == str(int(world.config["train"]["timeout_s"] + 3600))
+    assert not world.fake.pods  # terminated
+    command = next(c for s in world.shells.values() for c in s.commands if c.startswith("# bench-job train"))
+    assert "env/train/requirements.lock" in command and "/opt/bench-train" in command  # the train lock's environment
+
+
+def test_a_failed_training_on_runpod_is_a_refusal_terminates_the_pod_and_keeps_the_previous_adapter(runpod_repo, monkeypatch):
+    from bench import train
+
+    world = runpod_repo
+    rserve.setup(world.provider())
+    monkeypatch.setattr(train, "precheck", lambda plan, rows: None)
+    before = facts.sha256_dir(paths.ROOT / "train" / "adapters" / "c0" / "adapter")
+    world.jobs["train"] = train_job({}, rc=1)
+    with pytest.raises(train.TrainError, match="on RunPod: job train exited with 1"):
+        train.train_cluster(str(world.config_path), "c0", "runpod")
+    assert not world.fake.pods
+    assert facts.sha256_dir(paths.ROOT / "train" / "adapters" / "c0" / "adapter") == before
+
+
+def test_the_train_job_checks_the_dataset_and_leaves_the_adapter_on_the_volume(tmp_path, monkeypatch):
+    from bench import train
+    from runpod_apps import job
+
+    _, _, config = make_s5_repo(tmp_path, monkeypatch)
+    plan, raw = train.training_plan(config, "c0")
+    volume = tmp_path / "adapters"
+    volume.mkdir()
+    monkeypatch.setattr(common, "ADAPTERS", str(volume))
+    monkeypatch.setattr(common, "gpu_names", lambda: ["NVIDIA A100 80GB PCIe"])
+
+    def fake_train_lora(plan_, rows, out_dir, device):
+        assert (plan_, len(rows), device) == (plan, 4, "cuda")
+        out_dir.mkdir()
+        (out_dir / "adapter_config.json").write_text("{}")
+        return {"train_seconds": 1.0}
+
+    monkeypatch.setattr(train, "train_lora", fake_train_lora)
+    (tmp_path / "data.jsonl").write_bytes(raw)
+    (tmp_path / "in.json").write_text(json.dumps({"plan": plan, "dataset": str(tmp_path / "data.jsonl")}))
+    assert job.main(["train", str(tmp_path / "in.json"), str(tmp_path / "out.json")]) == 0
+    out = json.loads((tmp_path / "out.json").read_text())
+    assert facts.sha256_dir(volume / out["sha256"]) == out["sha256"] and out["observed_gpus"] == ["NVIDIA A100 80GB PCIe"]
+    assert [p.name for p in volume.iterdir()] == [out["sha256"]]  # no partial left
+    (tmp_path / "data.jsonl").write_bytes(raw + b"\n ")
+    with pytest.raises(RuntimeError, match="sha256 differs"):
+        job.main(["train", str(tmp_path / "in.json"), str(tmp_path / "out.json")])
+
+
+def test_bench_train_takes_runpod(tmp_path, monkeypatch):
+    from bench import train
+
+    _, config_path, _ = make_s5_repo(tmp_path, monkeypatch)
+    seen = {}
+    monkeypatch.setattr(train, "train_cluster", lambda *a: seen.setdefault("args", a) and {
+        "manifest": paths.ROOT / "x", "fact": None, "missing": [], "modal_key": None})
+    assert cli.main(["train", "--config", str(config_path), "--cluster", "c0", "--on", "runpod"]) == 0
+    assert seen["args"] == (str(config_path), "c0", "runpod")
 
 
 def test_preflight_cli_takes_runpod_and_the_training_backend(tmp_path, monkeypatch):

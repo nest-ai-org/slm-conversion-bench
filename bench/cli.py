@@ -78,8 +78,9 @@ def main(argv=None) -> int:
     p = sub.add_parser("train", help="S5: one LoRA adapter for a cluster; registers the adapters fact once every cluster has one")
     p.add_argument("--config", default="config.yaml")
     p.add_argument("--cluster", required=True)
-    p.add_argument("--on", required=True, choices=("local", "modal", "tinker"),
-                   help="local: this machine; modal: a Modal GPU (the registered configuration's); tinker: "
+    p.add_argument("--on", required=True, choices=("local", "modal", "runpod", "tinker"),
+                   help="local: this machine; modal: a Modal GPU (the registered configuration's); runpod: a "
+                        "RunPod GPU pod on train.gpu (runpod_apps/train.py, any candidate); tinker: "
                         "Thinking Machines' Tinker, Qwen3-8B only (bench/train_tinker.py)")
     p.add_argument("--tinker-config", default="configs/train-tinker.yaml",
                    help="--on tinker only: what Tinker needs besides config.yaml's train section")
@@ -96,7 +97,7 @@ def main(argv=None) -> int:
     p.add_argument("--config", default="config.yaml")
     p.add_argument("--parity", metavar="CLUSTER", help="run P-4 on this cluster's adapter against the served candidate")
     p.add_argument("--on", default="modal", choices=("local", "modal", "runpod"), help="where P-4's HF-PEFT reference runs")
-    p.add_argument("--train-backend", choices=("modal", "tinker"),
+    p.add_argument("--train-backend", choices=("modal", "runpod", "tinker"),
                    help="where the adapters are trained, for training_time (default: runpod.train_backend when the "
                         "configuration has a runpod section, else modal)")
     p = sub.add_parser("serve", help="the SLM server on RunPod: setup, download, up, down, status, tunnel "

@@ -4,6 +4,8 @@ checkout's code, uploaded). Each mirrors a Modal function, through the same shar
     serve <plan.json>              modal_apps/serve_vllm.py:Server (common.start_serving), then waits on vLLM
     download <in.json>             modal_apps/serve_vllm.py:download (the weights at the pinned revision)
     parity <in.json> <out.json>    modal_apps/train.py:peft_reference (bench.preflight.peft_generate on the GPU)
+    train <in.json> <out.json>     modal_apps/train.py:train_adapter (bench.train.train_lora on the GPU), the
+                                   adapter left on the volume at /adapters/<sha256>
     aiperf <args.json> <run dir>   modal_apps/loadtest.py:run_aiperf (bench.loadtest.run_level)
     calibrate <in.json> <out.json> a few short requests at fixed concurrencies, timed (the tunnel's overhead)
 """
@@ -100,6 +102,44 @@ def parity(in_path: str, out_path: str) -> int:
     return 0
 
 
+def train(in_path: str, out_path: str) -> int:
+    """bench.train.train_lora on this pod's GPU, as modal_apps/train.py:train_adapter runs it: the dataset
+    checked against the plan's sha256, the adapter saved to the volume at /adapters/<sha256> (through a
+    temporary name, so an interrupted copy is never taken for an adapter), and what the local side records."""
+    started = time.monotonic()
+    import shutil
+    import tempfile
+    from datetime import datetime, timezone
+
+    from bench.contracts.facts import sha256_dir
+    from bench.train import parse_dataset, sha256_bytes, train_lora
+    from modal_apps import common
+
+    spec = json.loads(Path(in_path).read_text())
+    plan = spec["plan"]
+    raw = Path(spec["dataset"]).read_bytes()
+    if sha256_bytes(raw) != plan["dataset"]["sha256"]:
+        raise RuntimeError("the dataset received is not the one planned (sha256 differs)")
+    rows = parse_dataset(raw, plan["dataset"]["path"])
+    trained_at = datetime.now(timezone.utc).isoformat()
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / "adapter"
+        stats = train_lora(plan, rows, out, "cuda")
+        sha = sha256_dir(out)
+        destination = Path(common.ADAPTERS) / sha
+        if not destination.is_dir() or sha256_dir(destination) != sha:
+            partial = Path(common.ADAPTERS) / f".train-{sha}"
+            shutil.rmtree(partial, ignore_errors=True)
+            shutil.copytree(out, partial)
+            shutil.rmtree(destination, ignore_errors=True)
+            partial.rename(destination)
+    result = {"sha256": sha, "stats": stats, "function_seconds": round(time.monotonic() - started, 3),
+              "observed_gpus": common.gpu_names(), "versions": versions(REFERENCE_PACKAGES + ("trl",)),
+              "started_at": trained_at, "finished_at": datetime.now(timezone.utc).isoformat()}
+    Path(out_path).write_text(json.dumps(result))
+    return 0
+
+
 def aiperf(args_path: str, run_dir: str) -> int:
     """bench.loadtest.run_level with this pod's credentials: vLLM's key from the RunPod secret (VLLM_API_KEY),
     the headers from the variables headers_env names (none on RunPod)."""
@@ -151,7 +191,8 @@ def calibrate(in_path: str, out_path: str) -> int:
 
 
 def main(argv) -> int:
-    jobs = {"serve": serve, "download": download, "parity": parity, "aiperf": aiperf, "calibrate": calibrate}
+    jobs = {"serve": serve, "download": download, "parity": parity, "train": train, "aiperf": aiperf,
+            "calibrate": calibrate}
     if not argv or argv[0] not in jobs:
         print(f"usage: python -m runpod_apps.job {{{','.join(jobs)}}} ...", file=sys.stderr)
         return 2

@@ -162,7 +162,9 @@ def check_pilot_spend(config: Dict[str, Any]) -> Dict[str, Any]:
 
 
 
-TRAIN_BACKENDS = ("modal", "tinker")
+TRAIN_BACKENDS = ("modal", "runpod", "tinker")
+BACKEND_NAMES = {"modal": "Modal", "runpod": "RunPod", "tinker": "Tinker"}
+GPU_BACKENDS = ("modal", "runpod")  # trained on train.gpu: its tokens per second are that GPU's
 
 
 def train_backend(config: Dict[str, Any], backend: Optional[str] = None) -> str:
@@ -186,7 +188,7 @@ def check_training_time(config: Dict[str, Any], backend: Optional[str] = None) -
                     "and the largest one overnight (SPEC 7.1, 7.3)")
     manifests, unreadable = _manifests("*/manifest.json", train.adapters_dir())
     gpu_runs = [m for m in manifests if m.get("where") == backend and m["stats"].get("tokens_per_second")
-                and (backend != "modal" or m.get("gpu") == config["train"]["gpu"])]
+                and (backend not in GPU_BACKENDS or m.get("gpu") == config["train"]["gpu"])]
     evidence: Dict[str, Any] = {"train_hours_max": budget_h, "unreadable_manifests": unreadable}
     if backend != "modal":
         evidence["backend"] = backend
@@ -195,8 +197,8 @@ def check_training_time(config: Dict[str, Any], backend: Optional[str] = None) -
         plans = {path.stem: train.training_plan(config, path.stem) for path in datasets}
         gpu_runs = [m for m in gpu_runs if m.get("base") in [plan["base"] for plan, _ in plans.values()]]
         if not gpu_runs:
-            evidence["needs"] = (f"the datasets (bench datasets) and one adapter trained on {backend.capitalize()} on "
-                                 f"this base{' and GPU' if backend == 'modal' else ''} (bench train --on {backend}), "
+            evidence["needs"] = (f"the datasets (bench datasets) and one adapter trained on {BACKEND_NAMES[backend]} on "
+                                 f"this base{' and GPU' if backend in GPU_BACKENDS else ''} (bench train --on {backend}), "
                                  "to measure the tokens trained per second")
             return _check("training_time", precondition, PENDING, evidence,
                           "train the smallest cluster first, then run preflight again")

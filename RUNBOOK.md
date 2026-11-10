@@ -451,6 +451,16 @@ At the end of the day, check the console's Pods page, and the network volume if 
   for the reference and the warm-up after it, so run nothing else against it meanwhile. If the server does
   not come back, the error says so and the pod is still billing: `down`, then `up`. `training_time`
   reads the Tinker manifests (`runpod.train_backend: tinker`; `--train-backend` overrides).
+
+  **When the chosen base is not Qwen3-8B** (Tinker trains only Qwen3-8B), train on a RunPod GPU instead:
+  `bench train --cluster <c> --on runpod` runs the TRL/PEFT code of `--on modal` (`bench.train.train_lora`)
+  in a pod on `train.gpu`, in the training environment (`runpod.images.train`, else the train lock installed on
+  the volume by the first job). The adapter is left on the volume at `/adapters/<sha256>` and downloaded into
+  `train/adapters/<c>/`; the manifest says `where: runpod` and bills the pod's seconds, creation to
+  termination, at `modal.gpu_prices`. The pod terminates itself an hour past `train.timeout_s`. Unlike Modal,
+  nothing collects a training whose local process died: keep the machine awake (`caffeinate -i`), or run the
+  command again. One process per cluster trains them at the same time, one pod each. Then
+  `bench preflight --train-backend runpod` reads these manifests for `training_time`.
 - **Step 10:** `bench loadtest ... --on runpod`. AIPerf runs in a CPU pod in the server's data center. That
   pod reaches vLLM through its own SSH tunnel with a key pair made for this load test, which the server
   authorizes and then removes. The runs come back into `runs/<id>/` with `where: runpod` and `gpu: A100-80GB`,

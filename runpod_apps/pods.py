@@ -330,10 +330,11 @@ class Provider:
 
     @contextmanager
     def job_pod(self, role: str, image: str, gpu: Optional[str] = None, cpu_vcpus: Optional[int] = None,
-                env: Optional[Dict[str, str]] = None, candidate: Optional[str] = None) -> Iterator[Dict[str, Any]]:
+                env: Optional[Dict[str, str]] = None, candidate: Optional[str] = None,
+                hours: Optional[float] = None) -> Iterator[Dict[str, Any]]:
         """A pod for one job: created, reached, given the code; terminated whatever happens (and past
-        runpod.max_pod_hours.job by itself)."""
-        body = pod_body(self.settings, self.volume(), role, image, deadline(self.settings, "job"),
+        runpod.max_pod_hours.job, or `hours` when given, by itself)."""
+        body = pod_body(self.settings, self.volume(), role, image, deadline(self.settings, "job", hours),
                         rs.public_key(self.settings), candidate=candidate,
                         gpu=gpu, cpu_vcpus=cpu_vcpus, env=env)
         pod = self.create(role, body, candidate)

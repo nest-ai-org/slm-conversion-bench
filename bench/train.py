@@ -458,7 +458,8 @@ def _device() -> str:
 
 
 def train_cluster(config_path: str, cluster: str, on: str) -> Dict[str, Any]:
-    """`bench train`: train locally (CPU, or a local GPU) or in the Modal GPU function; write the adapter
+    """`bench train`: train locally (CPU, or a local GPU), in the Modal GPU function or on a RunPod GPU pod
+    (runpod_apps/train.py); write the adapter
     and its manifest; register the set when it is complete."""
     from bench.contracts.config import load_config
 
@@ -501,8 +502,30 @@ def train_cluster(config_path: str, cluster: str, on: str) -> Dict[str, Any]:
             code = {"commit": run["commit"], "dirty": run["dirty"], "code_sha256": run["code_sha256"],
                     "modal_key": modal_key(plan, identity)}
             times = {"started_at": run["started_at"], "finished_at": run["finished_at"]}
+        elif on == "runpod":
+            precheck(plan, parse_dataset(raw, plan["dataset"]["path"]))
+            sys.path.insert(0, str(paths.ROOT))
+            from bench.provenance import git_state
+            from runpod_apps import train as runpod_train
+            from runpod_apps.settings import RunPodError
+
+            try:
+                result = runpod_train.train_adapter(config, plan, raw, trained)
+            except RunPodError as e:
+                raise TrainError(f"on RunPod: {e}") from None
+            if sha256_dir(trained) != result["sha256"]:
+                raise TrainError("the adapter downloaded from RunPod is not the one trained there (sha256 differs)")
+            stats = {**result["stats"], "observed_gpus": result.get("observed_gpus"),
+                     "function_seconds": result["function_seconds"], "pod_id": result["pod_id"],
+                     "pod_usd_per_hour": result.get("usd_per_hour"), "job_versions": result.get("versions")}
+            # the pod is billed from its creation to its termination: the environment, the base's load and the
+            # adapter's download included, at the dated price of train.gpu (the pod's own $/h is in stats)
+            billing = gpu_cost(config, config["train"]["gpu"], result["pod_seconds"])
+            code = {**git_state(), "code_archive_sha256": result["code_archive_sha256"]}
+            times = {"started_at": result["started_at"], "finished_at": result["finished_at"],
+                     "pod_created_at": result["pod_created_at"]}
         else:
-            raise TrainError(f"--on must be local or modal, not {on!r}")
+            raise TrainError(f"--on must be local, modal or runpod, not {on!r}")
         adapter = _install_adapter(cluster, trained)
     if on == "local":
         from bench.provenance import git_state
