@@ -1,16 +1,26 @@
-"""`bench loadtest --engine <engine> --source <run_id>`: the execution `loadtest` (SPEC 6.6; J8's input).
+"""`bench loadtest --engine <engine> [--cluster <c>] --source <run_id>`: the execution `loadtest` (SPEC 6.6;
+J8's input).
 
-Replays the real calls of an execution: every line of the source run's `calls.jsonl` (every invocation and
+Replays the real calls of an execution: every line of the source run's `calls.jsonl` (of one cluster, for an
+adapter: below), every invocation and
 attempt the agent sent, retries included) becomes one request body, the one the agent's
 client sends (`bench/agent/hooks.py:chat_model`: model, messages, temperature, max_tokens and the engine's
 other params, no streaming), with `model` set to the engine's served name. The pool is shuffled first with
 `seeds.loadtest_shuffle`: the file groups each question's calls together, so in file order every level would
 replay a handful of questions on a few databases, each its own mix. Without that seed the pool keeps the file
-order, as before it existed, and the manifest says which order was replayed. The first
-`warmup_request_count` calls warm the server up; then each concurrency level replays its own next
-`request_count` calls, once each, as AIPerf v0.13.0 `raw_payload` lines: no prompt is sent twice, so the
-prefix cache holds only what real traffic shares, never an exact repeat carried over from a previous level
-(a source too small for that wraps around, and the manifest says so). Every level is its own run:
+order, as before it existed, and the manifest says which order was replayed.
+
+**One cluster, one adapter** (`--cluster <c>`): an adapter is load-tested on the calls of its own cluster only,
+as the source recorded them (C1's `cluster`, the router's assignment), each of which must have gone to the
+engine under test; the source is B4's end-to-end execution on calib (or B4's replay of B0 on calib), J8 checks
+which. The base is load-tested on all of a B3 execution's calls, with no cluster. The first
+`warmup_request_count` calls warm the server up; then each concurrency level replays its own next calls, once
+each, as AIPerf v0.13.0 `raw_payload` lines: `request_count` calls, or `request_count_by_level[<concurrency>]`
+where the configuration gives one. **No call is replayed twice in a sweep**, so the prefix cache holds only what
+real traffic shares, never an exact repeat carried over from a previous level. A pool too small for the warm-up
+and every level (a small cluster) is refused, or with `short_source: reduce` every level's count is scaled
+down by the same factor (rounded down) and a level left with fewer calls than its concurrency is not run; the
+manifest records the counts configured and replayed, and the levels skipped. Every level is its own run:
 
     runs/loadtest-<engine>-c<concurrency>-<timestamp>/
         payloads.jsonl                 the lines replayed
@@ -116,14 +126,58 @@ def shuffle_pool(payloads: List[dict], seed: Optional[int]) -> List[dict]:
     return [payloads[i] for i in order]
 
 
-def level_slice(payloads: List[dict], warmup: int, level: int, count: int) -> Dict[str, Any]:
-    """The calls of one concurrency level: the `count` after the warm-up and the previous levels, wrapping
-    around (and saying so) only when the source is too small."""
-    n = len(payloads)
-    start = warmup + level * count
-    indices = [(start + i) % n for i in range(count)]
-    return {"payloads": [payloads[i] for i in indices], "offset": start % n,
-            "repeats": start + count > n or count > n}
+SHORT_SOURCE = ("refuse", "reduce")
+
+
+def level_counts(levels: List[int], settings: Dict[str, Any]) -> List[int]:
+    """The calls each level replays, as configured: `request_count_by_level[<concurrency>]`, else `request_count`."""
+    by_level = {int(k): int(v) for k, v in (settings.get("request_count_by_level") or {}).items()}
+    return [by_level.get(level, int(settings["request_count"])) for level in levels]
+
+
+def plan_sweep(n: int, warmup: int, levels: List[int], counts: List[int], short_source: str = "refuse",
+               what: str = "the source") -> Dict[str, Any]:
+    """Which calls of a pool of `n` each level replays: the warm-up first, then each level its own `count`
+    after the previous levels', none twice. A pool too small for all of them is refused (`refuse`), or every
+    count is scaled by the same factor, rounded down, and a level left with fewer calls than its concurrency is
+    skipped (`reduce`). Returns {"levels": [{"concurrency", "offset", "count", "configured"}], "skipped",
+    "reduced"}."""
+    if short_source not in SHORT_SOURCE:
+        raise LoadtestError(f"loadtest.short_source must be one of {SHORT_SOURCE}, not {short_source!r}")
+    available, needed = n - warmup, sum(counts)
+    if available <= 0:
+        raise LoadtestError(f"{what} has {n} calls: none is left after the {warmup} warm-up calls")
+    reduced = needed > available
+    if reduced and short_source == "refuse":
+        raise LoadtestError(f"{what} has {n} calls; the warm-up and the levels {levels} need {warmup + needed} without "
+                            f"replaying one (loadtest.short_source: refuse). Lower request_count, or reduce")
+    planned, skipped, offset = [], [], warmup
+    for level, configured in zip(levels, counts):
+        count = configured * available // needed if reduced else configured
+        if reduced and count < level:
+            skipped.append(level)
+            continue
+        planned.append({"concurrency": level, "offset": offset, "count": count, "configured": configured})
+        offset += count
+    if not planned:
+        raise LoadtestError(f"{what} has {n} calls: reduced, no level of {levels} keeps as many calls as its concurrency")
+    return {"levels": planned, "skipped": skipped, "reduced": reduced}
+
+
+def cluster_calls(calls: List[Dict[str, Any]], cluster: Optional[str], engine: str, source: str) -> List[Dict[str, Any]]:
+    """The source's calls an engine is load-tested on: with a cluster, only that cluster's, each of which must
+    have gone to `engine` (the router's choice, as C1 recorded it); an adapter always takes its cluster's."""
+    if cluster is None:
+        if "+lora:" in engine:
+            raise LoadtestError(f"{engine} is an adapter: it is load-tested on its cluster's calls (--cluster)")
+        return calls
+    mine = [c for c in calls if c.get("cluster") == cluster]
+    if not mine:
+        raise LoadtestError(f"runs/{source} has no call of cluster {cluster!r} (C1's cluster: the router's assignment)")
+    engines = sorted({c["engine"] for c in mine})
+    if engines != [engine]:
+        raise LoadtestError(f"runs/{source} sent the calls of cluster {cluster!r} to {engines}, not {engine}")
+    return mine
 
 
 def warm_up(base_url: str, headers: Dict[str, str], payloads: List[dict], timeout_s: float) -> int:
@@ -297,7 +351,7 @@ def _tokenizer(config: Dict[str, Any], engine: str, override: Optional[Dict[str,
 
 
 def loadtest(config_path: str, engine: str, source: str, on: str, concurrency: Optional[List[int]] = None,
-             tokenizer: Optional[Dict[str, str]] = None) -> List[Path]:
+             tokenizer: Optional[Dict[str, str]] = None, cluster: Optional[str] = None) -> List[Path]:
     import os
 
     from bench.contracts.config import config_sha256, engine_spec, load_config
@@ -318,14 +372,18 @@ def loadtest(config_path: str, engine: str, source: str, on: str, concurrency: O
                 raise LoadtestError(f"environment variable {endpoint['api_key_env']} is not set")
         headers = env_headers(endpoint.get("headers_env"))
     source_run = _source_calls(config, source)
+    pool = cluster_calls(source_run["calls"], cluster, engine, source)
     # absent, the file order: the seed is a configuration key, and a configuration without it replays as it did
     shuffle_seed = config["seeds"].get("loadtest_shuffle")
-    payloads = shuffle_pool(build_payloads(source_run["calls"], spec["model"], spec.get("params") or {},
+    payloads = shuffle_pool(build_payloads(pool, spec["model"], spec.get("params") or {},
                                            settings["stream"], config["call_sites"]), shuffle_seed)
     warmup = payloads[:min(settings["warmup_request_count"], len(payloads))]
     tok = _tokenizer(config, engine, tokenizer)
     vllm = endpoint["kind"] == "vllm"
-    levels = concurrency or settings["concurrency"]
+    levels = list(concurrency or settings["concurrency"])
+    sweep = plan_sweep(len(payloads), len(warmup), levels, level_counts(levels, settings),
+                       settings.get("short_source", "refuse"),
+                       f"runs/{source}" + (f" (cluster {cluster})" if cluster is not None else ""))
 
     remote, aiperf = None, None
     if on == "local":
@@ -351,9 +409,10 @@ def loadtest(config_path: str, engine: str, source: str, on: str, concurrency: O
     sweep_id = f"sweep-{_slug(engine)}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')}"
     context = remote.app.run() if remote else nullcontext()
     with context:
-        for index, level in enumerate(levels):
-            chosen = level_slice(payloads, len(warmup), index, settings["request_count"])
-            raw = "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in chosen["payloads"]).encode()
+        for index, planned in enumerate(sweep["levels"]):
+            level, count = planned["concurrency"], planned["count"]
+            chosen = payloads[planned["offset"]:planned["offset"] + count]
+            raw = "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in chosen).encode()
             started = datetime.now(timezone.utc)
             run_id = f"loadtest-{_slug(engine)}-c{level}-{started.strftime('%Y%m%dT%H%M%S.%fZ')}"
             run_dir = paths.RUNS / run_id
@@ -361,24 +420,27 @@ def loadtest(config_path: str, engine: str, source: str, on: str, concurrency: O
             (run_dir / PAYLOADS).write_bytes(raw)
             manifest = {
                 "run_id": run_id, "type": "loadtest", "sweep_id": sweep_id, "level_index": index,
-                "levels": list(levels), "engine": engine, "model": spec["model"],
+                "levels": [p["concurrency"] for p in sweep["levels"]], "levels_skipped": sweep["skipped"],
+                "engine": engine, "cluster": cluster, "model": spec["model"],
                 "endpoint_kind": endpoint["kind"], "where": on,
                 "gpu": config["serving"]["gpu"] if vllm else None,
                 "prefix_cache": config["serving"]["prefix_caching"] if vllm else None,
                 "server": f"vllm {config['serving']['vllm_version']}" if vllm else endpoint["kind"],
                 "source_run_id": source, "source_arm": source_run["arm"], "source_split": source_run["split"],
                 "source_status": source_run["status"],
-                "source_calls": len(payloads), "n_questions": len({c["question_id"] for c in source_run["calls"]}),
+                "source_calls": len(payloads), "source_calls_all": len(source_run["calls"]),
+                "n_questions": len({c["question_id"] for c in pool}),
                 "payload_shuffle_seed": shuffle_seed,  # null: the file order; the offset is in the order replayed
-                "payload_offset": chosen["offset"], "payloads_repeat": chosen["repeats"],
+                "payload_offset": planned["offset"], "payloads_repeat": False,  # never: plan_sweep refuses or reduces
                 "payloads_sha256": hashlib.sha256(raw).hexdigest(), "concurrency": level,
-                "request_count": settings["request_count"], "warmup_request_count": len(warmup),
+                "request_count": count, "request_count_configured": planned["configured"],
+                "request_count_reduced": sweep["reduced"], "warmup_request_count": len(warmup),
                 "stream": settings["stream"], "tokenizer": tok, "aiperf_version": settings["aiperf_version"],
                 "config_sha256": config_sha256(config), **git_state(),
                 "started_at": started.isoformat(), "finished_at": None, "status": "running",
             }
             (run_dir / "manifest.json").write_text(redact(json.dumps(manifest, indent=2), config) + "\n")
-            args = {"url": url, "model": spec["model"], "concurrency": level, "request_count": settings["request_count"],
+            args = {"url": url, "model": spec["model"], "concurrency": level, "request_count": count,
                     "warmup": warmup, "tokenizer": tok, "timeout_s": settings["request_timeout_s"],
                     "stream": settings["stream"], "base_url": endpoint["base_url"],
                     "ready_timeout_s": settings["ready_timeout_s"], "headers_env": endpoint.get("headers_env") or {},
@@ -430,7 +492,8 @@ def cli(args) -> int:
 
         errors += (RunPodError,)
     try:
-        run_dirs = loadtest(args.config, args.engine, args.source, args.on, args.concurrency, tokenizer)
+        run_dirs = loadtest(args.config, args.engine, args.source, args.on, args.concurrency, tokenizer,
+                            getattr(args, "cluster", None))
     except errors as e:
         print(f"bench loadtest: {e}", file=sys.stderr)
         return 2

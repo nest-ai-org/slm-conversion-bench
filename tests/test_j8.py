@@ -34,9 +34,26 @@ def export(p95_ms, rps):
             "request_throughput": {"unit": "requests/sec", "avg": rps}}
 
 
-def loadtest(run_id, concurrency, p95_ms, rps, engine="slm:qwen3-8b", gpu="L4", cache=True, sweep=None):
+B3, B4 = "agent-B3-calib", "agent-B4-calib"
+
+
+def sources(base="slm:qwen3-8b", clusters=("c0", "c1")):
+    """The traffic each engine serves: B3 on calib, every call to the base; B4 on calib, each cluster's calls
+    to the adapter the router chose for it (here named after the cluster)."""
+    write_run(B3, {"type": "agent", "arm": "B3", "split": "calib"},
+              [call(B3, q, "select_tables", role="slm", engine=base, model="m") for q in ("1", "2")])
+    write_run(B4, {"type": "agent", "arm": "B4", "split": "calib"},
+              [call(B4, str(q), "select_tables", role="slm", engine=f"{base}+lora:{c}", cluster=c, model="m")
+               for q, c in enumerate(clusters, start=1)])
+
+
+def loadtest(run_id, concurrency, p95_ms, rps, engine="slm:qwen3-8b", gpu="L4", cache=True, sweep=None, **manifest):
+    """One level of a sweep; an adapter's replays its cluster (named after it) of B4, the base all of B3."""
+    adapter = engine.partition("+lora:")[2]
+    sources()
     write_run(run_id, {"type": "loadtest", "engine": engine, "gpu": gpu, "concurrency": concurrency, "prefix_cache": cache,
-                       "sweep_id": sweep or f"sweep-{engine}"}, files={j8.EXPORT: export(p95_ms, rps)})
+                       "sweep_id": sweep or f"sweep-{engine}", "cluster": adapter or None,
+                       "source_run_id": B4 if adapter else B3, **manifest}, files={j8.EXPORT: export(p95_ms, rps)})
     return run_id
 
 
@@ -45,10 +62,13 @@ def test_sustained_throughput_is_the_best_within_the_bound():
               {"concurrency": 8, "p95_ms": 900, "throughput_rps": 10.0},
               {"concurrency": 32, "p95_ms": 3000, "throughput_rps": 14.0}]
     result = j8.judge(levels, 0.80, 1000, [0.2, 0.5, 1.0])
-    assert result["sustained"]["concurrency"] == 8 and result["requests_per_hour"] == 36000
+    assert result["sustained"]["concurrency"] == 8 and result["requests_per_hour"] == 36000 and result["within_slo"]
     assert result["cost_per_request"] == pytest.approx({"20%": 0.80 / 7200, "50%": 0.80 / 18000, "100%": 0.80 / 36000})
-    with pytest.raises(JudgmentError, match="no load level"):
-        j8.judge(levels, 0.80, 100, [0.5])
+    # no level within the SLO is a result: no sustained throughput, no cost at any utilization, and why
+    none = j8.judge(levels, 0.80, 100, [0.2, 1.0])
+    assert (none["within_slo"], none["sustained"], none["requests_per_hour"]) == (False, None, None)
+    assert none["cost_per_request"] == {"20%": None, "100%": None} and len(none["levels"]) == 3
+    assert none["why"] == "no load level keeps p95 within 100 ms: the SLM does not sustain the API's latency"
 
 
 def test_units_are_checked():
@@ -64,9 +84,9 @@ def test_run_reads_loadtests_and_pre_registered_settings(tmp_path, monkeypatch):
     runs = [loadtest("loadtest-1", 1, 400, 2.0), loadtest("loadtest-8", 8, 900, 10.0)]
     result = read_result(j8.run(runs, config, slo_from=pilot()), "J8")
     assert result["result"]["engine"] == "slm:qwen3-8b" and result["result"]["gpu"] == "L4"
-    assert result["result"]["cost_per_request"]["50%"] == pytest.approx(0.8 / 18000)
-    assert result["result"]["gpu_prices_as_of"] == "2026-09-30"
-    assert set(result["reads"]["loadtests"]) == set(runs)
+    assert result["result"]["engines"]["slm:qwen3-8b"]["cost_per_request"]["50%"] == pytest.approx(0.8 / 18000)
+    assert result["result"]["gpu_prices_as_of"] == "2026-09-30" and result["result"]["outside_slo"] == []
+    assert set(result["reads"]["loadtests"]) == set(runs) and set(result["reads"]["sources"]) == {B3}
     assert result["reads"]["slo_from"]["run_id"] == PILOT
     assert result["reads"]["config"] == ["cost.p95_slo_cap_ms", "cost.slo_from", "cost.utilizations", "modal.gpu_prices",
                                          "serving.cpu", "serving.memory_gib"]  # the configuration keys J8 read
@@ -114,10 +134,13 @@ def test_the_slo_is_the_stricter_of_the_cap_and_the_llms_own_p95(tmp_path, monke
     fast = read_result(j8.run(runs, config, slo_from=pilot([500] * 20, "pilot-fast")), "J8")["result"]
     assert (fast["slo"]["llm_p95_ms"], fast["slo"]["slo_ms"]) == (500.0, 500.0)
     assert fast["engines"]["slm:qwen3-8b"]["sustained"]["concurrency"] == 1
-    assert fast["cost_per_request"]["100%"] == pytest.approx(0.8 / (2.0 * 3600))
-    # no level answers as fast as the LLM: no sustained throughput, never a silent fall back to the cap
-    with pytest.raises(JudgmentError, match="no load level keeps p95 within 300.0 ms"):
-        j8.run(runs, config, slo_from=pilot([300] * 20, "pilot-faster"))
+    assert fast["engines"]["slm:qwen3-8b"]["cost_per_request"]["100%"] == pytest.approx(0.8 / (2.0 * 3600))
+    # no level answers as fast as the LLM: no sustained throughput, never a silent fall back to the cap; a
+    # result J7 and J3 read on (the SLM does not keep up with the API), not an error that stops them
+    faster = read_result(j8.run(runs, config, slo_from=pilot([300] * 20, "pilot-faster")), "J8")["result"]
+    assert faster["outside_slo"] == ["slm:qwen3-8b"] and faster["engines"]["slm:qwen3-8b"]["within_slo"] is False
+    assert set(faster["engines"]["slm:qwen3-8b"]["cost_per_request"].values()) == {None}
+    assert faster["engines"]["slm:qwen3-8b"]["why"].startswith("no load level keeps p95 within 300.0 ms")
 
 
 def test_the_llms_p95_is_over_the_first_attempts_of_a_done_b0_run_on_calib(tmp_path, monkeypatch):
@@ -153,7 +176,7 @@ def test_the_price_is_the_containers_gpu_cpu_and_memory(tmp_path, monkeypatch):
     per_second = {"gpu": 1.8 / 3600, "cpu": 8 * 0.00001, "memory": 32 * 0.000002}
     assert result["price_per_second"] == pytest.approx(per_second)
     assert result["price_per_hour"] == pytest.approx(1.8 + 8 * 0.036 + 32 * 0.0072)  # 2.3184, not the GPU's 1.8
-    assert result["cost_per_request"]["100%"] == pytest.approx(2.3184 / 36000)
+    assert result["engines"]["slm:qwen3-8b"]["cost_per_request"]["100%"] == pytest.approx(2.3184 / 36000)
     # the hash is of the whole price block, the one the report compares with the configuration's
     assert result["gpu_prices_sha256"] == hashlib.sha256(canonical(config["modal"]["gpu_prices"])).hexdigest()
     dearer = {**config, "modal": {"gpu_prices": {**config["modal"]["gpu_prices"], "cpu_usd_per_core_s": 0.00002}}}
@@ -176,20 +199,68 @@ def test_the_shipped_configuration_prices_the_container_all_in(tmp_path, monkeyp
     assert sum(per_second.values()) * 3600 == pytest.approx(1.7892)  # US$1.79/h, the pod's price
 
 
-def test_adapters_are_measured_apart_and_combined_by_the_stated_rule(tmp_path, monkeypatch):
+def test_each_adapter_is_measured_on_its_own_cluster_and_keeps_its_own_cost(tmp_path, monkeypatch):
     _, config = repo(tmp_path, monkeypatch, settings())
     pilot()
     runs = [loadtest("lt-c0-1", 1, 400, 4.0, engine="slm:qwen3-8b+lora:c0"),
             loadtest("lt-c0-8", 8, 900, 10.0, engine="slm:qwen3-8b+lora:c0"),
-            loadtest("lt-c1-8", 8, 800, 5.0, engine="slm:qwen3-8b+lora:c1")]
+            loadtest("lt-c1-8", 8, 800, 5.0, engine="slm:qwen3-8b+lora:c1"),
+            loadtest("lt-base-8", 8, 700, 8.0)]
+    found = read_result(j8.run(runs, config, slo_from=PILOT), "J8")
+    result = found["result"]
+    assert result["engine"] == "slm:qwen3-8b" and "cost_per_request" not in result  # no combined cost
+    c0, c1, base = (result["engines"][e] for e in ("slm:qwen3-8b+lora:c0", "slm:qwen3-8b+lora:c1", "slm:qwen3-8b"))
+    assert (c0["cluster"], c0["source_run_id"], c0["sweep_id"]) == ("c0", B4, "sweep-slm:qwen3-8b+lora:c0")
+    assert (base["cluster"], base["source_run_id"]) == (None, B3)
+    # each engine its own: c0 sustains 10 rps, c1 5 rps, the base 8 rps
+    assert c0["cost_per_request"]["100%"] == pytest.approx(0.8 / (10.0 * 3600))
+    assert c1["cost_per_request"]["100%"] == pytest.approx(0.8 / (5.0 * 3600))
+    assert base["cost_per_request"]["100%"] == pytest.approx(0.8 / (8.0 * 3600))
+    assert result["combined"] == {"rule": "none: each SLM call is priced at its own engine's sweep, an adapter's on its "
+                                          "cluster's calls",
+                                  "engines": ["slm:qwen3-8b", "slm:qwen3-8b+lora:c0", "slm:qwen3-8b+lora:c1"],
+                                  "loadtests": sorted(runs), "sweeps": ["sweep-slm:qwen3-8b", "sweep-slm:qwen3-8b+lora:c0",
+                                                                        "sweep-slm:qwen3-8b+lora:c1"]}
+    assert set(found["reads"]["sources"]) == {B3, B4} and result["source_run_ids"] == [B3, B4]
+
+
+def test_an_engine_outside_the_slo_is_reported_and_the_others_are_still_priced(tmp_path, monkeypatch):
+    _, config = repo(tmp_path, monkeypatch, settings(cap_ms=1000))
+    pilot()
+    runs = [loadtest("lt-c0-1", 1, 400, 4.0, engine="slm:qwen3-8b+lora:c0"),
+            loadtest("lt-c1-1", 1, 1500, 1.0, engine="slm:qwen3-8b+lora:c1"),  # even alone, slower than the SLO
+            loadtest("lt-c1-8", 8, 4000, 3.0, engine="slm:qwen3-8b+lora:c1")]
     result = read_result(j8.run(runs, config, slo_from=PILOT), "J8")["result"]
-    assert result["engine"] == "slm:qwen3-8b"
-    assert result["engines"]["slm:qwen3-8b+lora:c0"]["sustained"]["throughput_rps"] == 10.0
-    # combined: the dearer engine's cost per request (c1 sustains 5 rps)
-    assert result["cost_per_request"]["100%"] == pytest.approx(0.8 / (5.0 * 3600))
-    assert result["combined"] == {"rule": "the highest cost per request among the engines measured",
-                                  "engines": ["slm:qwen3-8b+lora:c0", "slm:qwen3-8b+lora:c1"], "loadtests": sorted(runs),
-                                  "sweeps": ["sweep-slm:qwen3-8b+lora:c0", "sweep-slm:qwen3-8b+lora:c1"]}
+    assert result["outside_slo"] == ["slm:qwen3-8b+lora:c1"]
+    assert result["engines"]["slm:qwen3-8b+lora:c0"]["cost_per_request"]["100%"] == pytest.approx(0.8 / (4.0 * 3600))
+    assert result["engines"]["slm:qwen3-8b+lora:c1"]["sustained"] is None
+
+
+def test_each_sweeps_source_is_the_traffic_its_engine_serves(tmp_path, monkeypatch):
+    _, config = repo(tmp_path, monkeypatch, settings())
+    pilot()
+    ok = loadtest("lt-c0", 8, 900, 10.0, engine="slm:qwen3-8b+lora:c0")
+    for run_id, engine, manifest, reason in (
+            ("lt-nocluster", "slm:qwen3-8b+lora:c0", {"cluster": None}, "has no cluster: an adapter is load-tested on its cluster's calls"),
+            ("lt-basecluster", "slm:qwen3-8b", {"cluster": "c0"}, "replays cluster 'c0': the base serves B3's calls"),
+            ("lt-b0", "slm:qwen3-8b+lora:c0", {"source_run_id": PILOT}, f"{PILOT}: arm is 'B0'"),
+            ("lt-base-b4", "slm:qwen3-8b", {"source_run_id": B4}, f"{B4}: arm is 'B4'"),
+            ("lt-nosource", "slm:qwen3-8b", {"source_run_id": None}, "records no source_run_id"),
+            # the router sent cluster c1's calls to the c1 adapter, not to c0's
+            ("lt-wrong", "slm:qwen3-8b+lora:c0", {"cluster": "c1"}, r"sent the calls slm:qwen3-8b\+lora:c0 was load-tested on "
+                                                                    r"\(cluster 'c1'\) to \['slm:qwen3-8b\+lora:c1'\]"),
+            ("lt-c9", "slm:qwen3-8b+lora:c9", {}, r"\(cluster 'c9'\) to no engine")):
+        with pytest.raises(JudgmentError, match=reason):
+            j8.run([loadtest(run_id, 8, 900, 10.0, engine=engine, sweep=run_id, **manifest)], config, slo_from=PILOT)
+    loadtest("lt-c0-other", 1, 400, 2.0, engine="slm:qwen3-8b+lora:c0", source_run_id=B3)
+    with pytest.raises(JudgmentError, match="mixes clusters or sources"):
+        j8.run([ok, "lt-c0-other"], config, slo_from=PILOT)
+    twin = loadtest("lt-twin", 8, 900, 10.0, engine="slm:qwen3-8b+lora:x", cluster="c0")
+    write_run(B4, {"type": "agent", "arm": "B4", "split": "calib"},
+              [call(B4, "1", "select_tables", role="slm", engine="slm:qwen3-8b+lora:c0", cluster="c0", model="m"),
+               call(B4, "2", "select_tables", role="slm", engine="slm:qwen3-8b+lora:x", cluster="c0", model="m")])
+    with pytest.raises(JudgmentError, match="sent the calls"):  # c0's calls went to two engines: neither is its adapter
+        j8.run([ok, twin], config, slo_from=PILOT)
 
 
 def test_one_sweep_per_engine_unless_one_is_named(tmp_path, monkeypatch):
@@ -201,7 +272,7 @@ def test_one_sweep_per_engine_unless_one_is_named(tmp_path, monkeypatch):
         j8.run(runs, config, slo_from=PILOT)
     chosen = read_result(j8.run(runs, config, sweeps=["sweep-b"], slo_from=PILOT), "J8")["result"]
     assert chosen["combined"]["sweeps"] == ["sweep-b"] and chosen["combined"]["loadtests"] == ["lt-b8"]
-    assert chosen["cost_per_request"]["100%"] == pytest.approx(0.8 / (4.0 * 3600))
+    assert chosen["engines"]["slm:qwen3-8b"]["cost_per_request"]["100%"] == pytest.approx(0.8 / (4.0 * 3600))
     write_run("lt-none", {"type": "loadtest", "engine": "slm:qwen3-8b", "gpu": "L4", "concurrency": 1, "prefix_cache": True},
               files={j8.EXPORT: export(400, 2.0)})
     with pytest.raises(JudgmentError, match="no sweep_id"):

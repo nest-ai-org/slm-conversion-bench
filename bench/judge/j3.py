@@ -16,13 +16,16 @@ correct query.
   at all. `estimated` usage is priced and the result is labelled `estimated`. A call with
   `source: api` and `cached_input: null` had its cache **not reported**: it is priced with no cache
   discount, so the arm's cost is an `upper_bound` (`cache_not_reported` counts them).
-- **The SLM** has no token price: each SLM call costs the load test's cost per request (J8) at each
-  utilization of `cost.utilizations` (J8 must have measured every SLM engine the calls used), so an arm with SLM calls has one total per API variant and
-  utilization (`standard@50%`), the highest cost per request among the engines these calls used
-  (J8 judges each engine apart). The SLM cost is `measured` only when every SLM call ran on one
-  engine and that engine is the base (B3); calls through adapters (B4, B5) spread over
-  several adapters on one server, which no single-engine load test measures, so their cost is
-  `extrapolated from per-adapter load tests` (`slm_cost_basis`).
+- **The SLM** has no token price: each SLM call costs the cost per request (J8) **of its own engine's
+  sweep** at each utilization of `cost.utilizations`: the base's for a B3 call, the adapter of the
+  call's cluster for a B4 or B5 call, load-tested on that cluster's calls (J8 must have measured every
+  SLM engine the calls used, and an adapter's sweep must be of the call's cluster). An arm with SLM calls
+  has one total per API variant and utilization (`standard@50%`). An engine with no load level within
+  the SLO (J8's `outside_slo`) has no cost: the totals its calls fall in are null, and
+  `slm_cost_basis.outside_slo` names it. The SLM cost is `measured` only when every SLM call ran on one
+  engine and that engine is the base (B3); calls through adapters (B4, B5) spread over several adapters
+  on one server, which a load test of one adapter alone does not measure, so their cost is
+  `extrapolated from per-cluster load tests` (`slm_cost_basis`).
 - **Per correct query**: the total over the execution divided by its correct questions, read from
   its `eval` execution (J1's source).
 - **Per question** (`by_question`: {question id: {scenario: cost}}): the cost of each question's calls,
@@ -70,11 +73,14 @@ def api_cost(call: dict, entry: Dict[str, Any]) -> Dict[str, Optional[float]]:
             "batch": standard * (1 - discount) if discount is not None else None}
 
 
-def price_calls(calls: List[dict], prices: Dict[str, Any], slm_per_request: Optional[Dict[str, float]] = None
-                ) -> Dict[str, Any]:
-    """Totals over `calls`: counts, tokens, API cost per variant, SLM cost per utilization."""
+def price_calls(calls: List[dict], prices: Dict[str, Any],
+                slm_per_request: Optional[Dict[str, Dict[str, Optional[float]]]] = None) -> Dict[str, Any]:
+    """Totals over `calls`: counts, tokens, API cost per variant, SLM cost per utilization. `slm_per_request`
+    is {engine: {utilization: cost per request}}, each SLM call priced at its own engine's; a null cost (an
+    engine outside the SLO) makes every total it falls in null."""
     table, api = prices.get("table") or {}, {v: 0.0 for v in API_VARIANTS}
-    slm: Dict[str, float] = {u: 0.0 for u in (slm_per_request or {})}
+    labels = sorted({u for costs in (slm_per_request or {}).values() for u in costs})
+    slm: Dict[str, Optional[float]] = {u: 0.0 for u in labels}
     counts = {"calls": 0, "slm_calls": 0, "failed_unbilled": 0, "estimated": 0, "cache_not_reported": 0}
     token_totals = {"input": 0, "cached_input": 0, "cache_write": 0, "output": 0}
     batch_known = True
@@ -95,9 +101,11 @@ def price_calls(calls: List[dict], prices: Dict[str, Any], slm_per_request: Opti
         if call["model_role"] == "slm":
             if slm_per_request is None:
                 raise JudgmentError("the calls include SLM calls: pass the load test's cost per request (J8)")
+            if call["engine"] not in slm_per_request:
+                raise JudgmentError(f"call {call['call_id']} ran on {call['engine']}, which the load test did not measure")
             counts["slm_calls"] += 1
-            for u, cost in slm_per_request.items():
-                slm[u] += cost
+            for u, cost in slm_per_request[call["engine"]].items():
+                slm[u] = None if slm[u] is None or cost is None else slm[u] + cost
             continue
         if not prices.get("as_of"):
             raise JudgmentError("prices.as_of is not set: an undated price table prices nothing")
@@ -125,7 +133,7 @@ def scenarios(priced: Dict[str, Any]) -> Dict[str, Optional[float]]:
         if not priced["slm"]:
             out[variant] = api
         for u, slm in priced["slm"].items():
-            out[f"{variant}@{u}"] = None if api is None else api + slm
+            out[f"{variant}@{u}"] = None if api is None or slm is None else api + slm
     return out
 
 
@@ -148,7 +156,7 @@ def replaceable_fraction(calls: List[dict], prices: Dict[str, Any], production_m
 
 
 def judge(calls: List[dict], question_ids: List[str], correct: Optional[Dict[str, bool]], prices: Dict[str, Any],
-          production_model: str, slm_per_request: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+          production_model: str, slm_per_request: Optional[Dict[str, Dict[str, Optional[float]]]] = None) -> Dict[str, Any]:
     priced = price_calls(calls, prices, slm_per_request)
     totals = scenarios(priced)
     n_correct = sum(correct.values()) if correct is not None else None
@@ -182,7 +190,10 @@ def engines_used(calls: List[dict]) -> set:
     return {c["engine"] for c in calls if c["model_role"] == "slm"}
 
 
-def slm_cost_per_request(j8_path: Optional[str], calls: List[dict]) -> Tuple[Optional[Dict[str, float]], Dict[str, Any]]:
+def slm_cost_per_request(j8_path: Optional[str], calls: List[dict]
+                         ) -> Tuple[Optional[Dict[str, Dict[str, Optional[float]]]], Dict[str, Any]]:
+    """{engine: {utilization: cost per request}} for the SLM engines the calls used, each its own sweep's (J8),
+    and what was read. An adapter's sweep must be of the cluster its calls were routed to."""
     engines = {c["engine"].split("+lora:")[0] for c in calls if c["model_role"] == "slm"}
     if not engines:
         return None, {}
@@ -191,19 +202,22 @@ def slm_cost_per_request(j8_path: Optional[str], calls: List[dict]) -> Tuple[Opt
     j8 = read_result(j8_path, "J8")
     if engines != {j8["result"]["engine"].split("+lora:")[0]}:
         raise JudgmentError(f"the load test measured {j8['result']['engine']!r}, the calls used {sorted(engines)}")
-    measured_engines = set(j8["result"].get("combined", {}).get("engines") or [j8["result"]["engine"]])
-    uncovered = sorted(engines_used(calls) - measured_engines)
+    per_engine = j8["result"].get("engines") or {}
+    used = sorted(engines_used(calls))
+    uncovered = [engine for engine in used if engine not in per_engine]
     if uncovered:
         raise JudgmentError(f"the load test did not measure every SLM engine the calls used: {uncovered}")
-    used = sorted(engines_used(calls))
-    per_engine = j8["result"].get("engines") or {}
-    if per_engine:  # the engines these calls used, not every engine the load test measured
-        cost = {u: max(per_engine[e]["cost_per_request"][u] for e in used) for u in per_engine[used[0]]["cost_per_request"]}
-    else:
-        cost = j8["result"]["cost_per_request"]
+    for call in calls:
+        swept = (per_engine.get(call["engine"]) or {}).get("cluster")
+        if call["model_role"] == "slm" and swept is not None and call.get("cluster") != swept:
+            raise JudgmentError(f"call {call['call_id']} of cluster {call.get('cluster')!r} ran on {call['engine']}, "
+                                f"whose sweep replayed cluster {swept!r}")
+    cost = {engine: per_engine[engine]["cost_per_request"] for engine in used}
     measured = len(used) == 1 and "+lora:" not in used[0]
-    basis = {"basis": "measured" if measured else "extrapolated from per-adapter load tests", "call_engines": used,
-             "rule": "the highest cost per request among the engines the calls used", "combined": j8["result"].get("combined")}
+    basis = {"basis": "measured" if measured else "extrapolated from per-cluster load tests", "call_engines": used,
+             "rule": "each SLM call at the cost per request of its own engine's sweep",
+             "outside_slo": [engine for engine in used if any(v is None for v in cost[engine].values())],
+             "combined": j8["result"].get("combined")}
     return cost, {"j8": result_reference(j8_path), "slm_cost_basis": basis}
 
 

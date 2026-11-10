@@ -660,6 +660,13 @@ def aiperf_job(world, monkeypatch):
     return run
 
 
+def small_sweep(world):
+    """A sweep the 12 calls of the source hold without replaying one: 2 warm-up calls, 5 per level."""
+    saved = yaml.safe_load(world.config_path.read_text())
+    saved["loadtest"].update(warmup_request_count=2, request_count=5)
+    world.config_path.write_text(yaml.safe_dump(saved))
+
+
 def test_the_load_test_runs_beside_the_server_and_j8_prices_it_at_runpods_price(runpod_repo, monkeypatch):
     from bench import loadtest
     from bench.judge import j8
@@ -672,7 +679,11 @@ def test_the_load_test_runs_beside_the_server_and_j8_prices_it_at_runpods_price(
     world.jobs["aiperf"] = aiperf_job(world, monkeypatch)
     monkeypatch.delenv("T_SLM_KEY")  # the client's key is the pod's secret: none is read here
     engine = f"slm:{TINY_NAME}+lora:{served('c0')}"
-    run_dirs = loadtest.loadtest(str(world.config_path), engine, _source_run(calls=SOURCE), "runpod", concurrency=[1, 4])
+    small_sweep(world)
+    # the adapter's traffic: cluster c0's calls of B4 on calib, each sent to it
+    source = write_run("agent-B4-calib-src", {"type": "agent", "arm": "B4", "split": "calib"},
+                       [dict(c, run_id="agent-B4-calib-src", engine=engine) for c in SOURCE]).name
+    run_dirs = loadtest.loadtest(str(world.config_path), engine, source, "runpod", concurrency=[1, 4], cluster="c0")
     manifests = [json.loads((d / "manifest.json").read_text()) for d in run_dirs]
     for m, level in zip(manifests, (1, 4)):
         assert (m["type"], m["status"], m["where"], m["engine"], m["concurrency"]) == ("loadtest", "done", "runpod", engine, level)
@@ -711,13 +722,15 @@ def test_the_load_test_runs_beside_the_server_and_j8_prices_it_at_runpods_price(
     result = read_result(j8.run([d.name for d in run_dirs], patched, slo_from=pilot), "J8")["result"]
     assert result["gpu"] == "A100-80GB" and result["gpu_prices_as_of"] == "2026-11-09"
     assert result["price_per_hour"] == pytest.approx(0.000497 * 3600)
-    assert result["cost_per_request"]["100%"] == pytest.approx(0.000497 * 3600 / (2.5 * 3600))
+    assert result["engines"][engine]["cost_per_request"]["100%"] == pytest.approx(0.000497 * 3600 / (2.5 * 3600))
+    assert result["engines"][engine]["cluster"] == "c0" and result["source_run_ids"] == [source]
 
 
 def test_the_load_test_needs_the_server_up(runpod_repo):
     from bench import loadtest
 
     world = runpod_repo
+    small_sweep(world)
     rserve.setup(world.provider())
     with pytest.raises(RunPodError, match="no pod serves"):
         loadtest.loadtest(str(world.config_path), f"slm:{TINY_NAME}", _source_run(calls=SOURCE), "runpod", concurrency=[1])

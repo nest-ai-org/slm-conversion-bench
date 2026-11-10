@@ -43,9 +43,13 @@ term open, the reading is stated here and in the row). A J4 comparison has one o
 every row: several runs (no verdict), non-inferior (the one-sided 95% lower bound above −Δ), worse
 (the one-sided 95% **upper** bound below −Δ: refuting takes the same standard as confirming) or
 inconclusive (neither), which a row states with the planned power. A cost verdict
-carries the labels of the costs it rests on (estimated, lower bound, upper bound, extrapolated), and
-one that rests on an upper-bound cost is inconclusive; arms priced from different price tables (by
-date or by content) are refused.
+carries the labels of the costs it rests on (estimated, lower bound, upper bound, extrapolated, no cost
+within the SLO), and one that rests on an upper-bound cost is inconclusive; arms priced from different
+price tables (by date or by content) are refused. **An SLM engine with no load level within the SLO**
+(J8's `outside_slo`) has no cost: an arm whose calls ran on it has none either (J3), so it is left out
+of every cost comparison, and a cost row with no priced SLM arm left is "not testable at the API's
+latency", naming the engines: the SLM does not sustain the latency of the API it replaces, which is a
+result, not missing data.
 Every verdict holds for this workload only: the map opens with a scope line, and every claim says
 "(this workload)" (T15).
 - V1/A1: judged on B4 alone (T7): confirms if B4 is non-inferior to B0, refutes if it is worse,
@@ -352,6 +356,7 @@ def gather(plan: Dict[str, Any], config: Dict[str, Any], ex_table: Callable, ex_
         if missing:
             raise JudgmentError(f"the J3 result of {arm} records no {', '.join(missing)}: it cannot say what its cost is")
         basis = (cost.get("slm_cost_basis") or {}).get("basis")
+        outside_slo = (cost.get("slm_cost_basis") or {}).get("outside_slo") or []
         if basis is not None and (j3["reads"].get("j8") or {}).get("sha256") != (sources.get("j8") or {}).get("sha256"):
             raise JudgmentError(f"the J3 result of {arm} priced its SLM calls with another load test than the plan's j8")
         (summary,) = ex_summary(rows[arm])
@@ -363,6 +368,7 @@ def gather(plan: Dict[str, Any], config: Dict[str, Any], ex_table: Callable, ex_
                      "run_id": j3["reads"]["run"]["run_id"], "cost_per_correct": costs_of(cost),
                      "cost_label": cost["label"], "lower_bound": cost["lower_bound"], "upper_bound": cost["upper_bound"],
                      "cache_not_reported": cost["cache_not_reported"], "slm_cost_basis": basis,
+                     "slm_outside_slo": outside_slo,
                      "failed_unbilled": cost["failed_unbilled"], "prices_as_of": cost["prices_as_of"],
                      "prices_sha256": cost["prices"]["sha256"],
                      "calls": cost["calls"], "replaceable_fraction": cost["replaceable_fraction"]}
@@ -580,7 +586,8 @@ def cost_ratios(data, by_question: Dict[str, Dict[str, Dict[str, float]]], corre
         slm, _ = best_slm(data, u)
         if base is None or slm is None:
             continue
-        trained = {a: pairs(a, f"standard@{u}") for a in slm_arms(data) if _passes_v1(data, a)}
+        trained = {a: pairs(a, f"standard@{u}") for a in slm_arms(data)
+                   if _passes_v1(data, a) and _cost(data, a, u) is not None}  # an arm outside the SLO has no cost
         out[u] = {"base": base, "slm": slm, **cost_ratio_ci(untrained, trained, seed, n_boot)}
     return out
 
@@ -628,7 +635,21 @@ def cost_labels(data, used: List[str]) -> List[str]:
             labels.add(f"upper bound (cache not reported for {found['cache_not_reported']} calls of {arm})")
         if found.get("slm_cost_basis") and found["slm_cost_basis"] != "measured":
             labels.add(f"{found['slm_cost_basis']} ({arm})")
+        if found.get("slm_outside_slo"):
+            labels.add(f"no cost within the SLO: {', '.join(found['slm_outside_slo'])} sustain no load level within the "
+                       f"p95 ({arm})")
     return sorted(labels)
+
+
+def outside_slo(data, arms: List[str]) -> List[str]:
+    """The SLM engines, among these arms' calls, with no load level within the SLO (J8): what leaves an arm
+    with no cost."""
+    return sorted({e for a in arms for e in (data["arms"].get(a) or {}).get("slm_outside_slo") or []})
+
+
+def _not_at_latency(engines: List[str]) -> str:
+    return (f"not testable at the API's latency (the SLM sustains no load level within the p95 SLO on "
+            f"{', '.join(engines)})")
 
 
 def cost_verdict(data, verdict: str, arms: List[str]) -> str:
@@ -733,6 +754,8 @@ def _a6(data, t5) -> Dict[str, str]:
     base, base_cost = best_untrained(data)
     at_low, at_high = _cost(data, "B5", low), _cost(data, "B5", high)
     quality = f"{_against_b0('B5', t5)}, {outcome(t5)}"
+    if (at_low is None or at_high is None) and base_cost is not None and outside_slo(data, ["B5"]):
+        return {**row, "result": quality, "verdict": cost_verdict(data, _not_at_latency(outside_slo(data, ["B5"])), arms)}
     if at_low is None or at_high is None or base_cost is None:
         return {**row, "result": quality, "verdict": cost_verdict(data, "no data", arms)}
     if "B5" not in slm_arms(data):  # allocated to an SLM, and no call reached one: an LLM system all the same
@@ -777,6 +800,9 @@ def _v3(data, t4, t5) -> Dict[str, str]:
         verdict = "no data"
     elif not passing:
         verdict = f"{_inconclusive(t4, t5)} (no SLM arm is non-inferior to B0)"
+    elif (low not in ratios or high not in ratios) and outside_slo(data, passing) \
+            and all(_cost(data, a, low) is None for a in passing):
+        verdict = _not_at_latency(outside_slo(data, passing))
     elif low not in ratios or high not in ratios:
         verdict = "no data"
     elif readings[low] == "meets":
@@ -800,7 +826,9 @@ def _av2(data) -> Dict[str, str]:
     b1 = _cost(data, "B1", "")
     cheapest = lambda u: min((c for a in slm_arms(data) for c in [_cost(data, a, u)] if c is not None), default=None)  # noqa: E731
     at_low, at_high = cheapest(low), cheapest(high)
-    if b1 is None or at_low is None or at_high is None:
+    if b1 is not None and at_low is None and outside_slo(data, slm_arms(data)):
+        verdict = _not_at_latency(outside_slo(data, slm_arms(data)))
+    elif b1 is None or at_low is None or at_high is None:
         verdict = "no data"
     elif b1 <= at_high:
         verdict = f"refutes the paper (AV2 wins: B1 costs no more even at {high} utilization)"
@@ -890,8 +918,10 @@ def steps(data: Dict[str, Any]) -> List[Dict[str, str]]:
                  "cost": "S5 training manifests (not a J1–J8 output)", "changed": _test_line(data, "B3|B4")})
     rested = sorted(c for c, d in (j7 or {}).get("clusters", {}).items() if d.get("cost_dependent"))
     rows.append({"step": "S6 · router", "did": ("allocation: " + ", ".join(f"{c} → {e}" for c, e in sorted(j7["allocation"].items()))
-                                                 + (f"; {len(rested)} chosen on the SLM cost extrapolated from per-adapter "
+                                                 + (f"; {len(rested)} chosen on the SLM cost extrapolated from per-cluster "
                                                     f"load tests alone ({', '.join(rested)})" if rested else "")
+                                                 + (f"; adapters with no load level within the SLO, never allocated: "
+                                                    f"{', '.join(j7['slm_outside_slo'])}" if j7.get("slm_outside_slo") else "")
                                                  if j7 else "—"),
                  "cost": unmeasured, "changed": _test_line(data, "B4|B5")})
     return rows

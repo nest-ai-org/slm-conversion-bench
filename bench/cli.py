@@ -90,6 +90,8 @@ def main(argv=None) -> int:
     p.add_argument("--on", required=True, choices=("local", "modal", "runpod"),
                    help="where the AIPerf client runs (modal, runpod: beside the server, in the same cloud)")
     p.add_argument("--concurrency", type=int, nargs="+", help="levels (default: loadtest.concurrency)")
+    p.add_argument("--cluster", help="an adapter's cluster: replay only the source's calls of that cluster (C1's "
+                                     "cluster), each sent to --engine; required for an adapter")
     p.add_argument("--tokenizer", help="HF repo of the engine's tokenizer, when the engine is not an SLM candidate")
     p.add_argument("--tokenizer-revision", help="its 40-hex commit")
     p = sub.add_parser("preflight", help="the Day-1 preconditions of SPEC 7.1 and P-4, each with its action")

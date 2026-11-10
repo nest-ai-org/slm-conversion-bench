@@ -35,9 +35,12 @@ def without_centroids(config):
     return config
 
 
-def loadtest(run_id, concurrency, p95_ms, rps):
-    write_run(run_id, {"type": "loadtest", "engine": "slm:qwen3-8b", "gpu": "L4", "concurrency": concurrency,
-                       "prefix_cache": True, "sweep_id": "sweep-1"},
+def loadtest(run_id, concurrency, p95_ms, rps, cluster=None):
+    """One level of a sweep: the base's on B3's calls, a cluster's adapter on that cluster's calls of B4."""
+    engine = f"slm:qwen3-8b+lora:qwen3-8b-{cluster}" if cluster else "slm:qwen3-8b"
+    write_run(run_id, {"type": "loadtest", "engine": engine, "gpu": "L4", "concurrency": concurrency,
+                       "prefix_cache": True, "sweep_id": f"sweep-{cluster or 'base'}", "cluster": cluster,
+                       "source_run_id": "replay-b4" if cluster else "agent-B3"},
               files={j8.EXPORT: {"request_latency": {"unit": "ms", "p95": p95_ms},
                                  "request_throughput": {"unit": "requests/sec", "avg": rps}}})
     return run_id
@@ -70,14 +73,15 @@ def world(tmp_path, monkeypatch):
         zeroshots[f"zeroshot-{name}"] = per_call_eval(f"eval-zeroshot-{name}", f"zeroshot-{name}", calls,
                                                       lambda c, n=name, q=quality: teacher_ok(c) and gold_correct(n, q)(c))
     j6_path, choice = j6.run(zeroshots, "eval-t", config)
-    j8_path = j8.run([loadtest("lt-4", 4, 60, 5.0), loadtest("lt-8", 8, 80, 12.0)], config, slo_from="agent-B0-calib")
 
     embedding = {"model": "fake-embedder", "revision": "0" * 40, "max_seq_length": 64, "truncation": "tail", "text": "prompt"}
     centroids = facts.write_fact("J5", "centroids", {"embedding": embedding, "clusters": {"c0": [1.0, 0.0], "c1": [0.0, 1.0]}})
     adapters = facts.write_fact("S5", "adapters", {
         "slm": "qwen3-8b", "choice": choice.parent.name, "centroids": centroids.parent.name, **trained_on(config),
         "adapters": {c: {"served_name": f"qwen3-8b-{c}", "sha256": c[1] * 64} for c in ("c0", "c1")}})
-    b4 = replay(t, "replay-b4", "slm:qwen3-8b+lora:x", 1.0, cluster_of=lambda c: "c0" if c["call_site"] in GOLD_SITES else "c1")
+    b4 = [{**c, "engine": f"slm:qwen3-8b+lora:qwen3-8b-{c['cluster']}"}  # each cluster's calls to its adapter
+          for c in replay(t, "replay-b4", "slm:qwen3-8b+lora:x", 1.0,
+                          cluster_of=lambda c: "c0" if c["call_site"] in GOLD_SITES else "c1")]
     write_run("replay-b4", {"type": "replay", "source_run_id": "agent-B0-calib", "arm": "B4", "split": "calib",
                             "facts": {"choice": choice.parent.name, "centroids": centroids.parent.name,
                                       "adapters": adapters.parent.name}}, b4)
@@ -90,13 +94,15 @@ def world(tmp_path, monkeypatch):
                               "split": "calib", "call_sites": routine},
               replay([c for c in t if c["question_id"] in QUESTIONS[:50] and c["call_site"] in routine], "replay-self",
                      "production_llm", 1.0, model="teacher-model"))
+    slm_calls = [call("agent-B3", q, "select_tables", parsed={}, role="slm", engine="slm:qwen3-8b", model="qwen3-8b",
+                      use=usage(1000, 0, 10)) for q in ("1", "2")]
+    write_run("agent-B3", {"type": "agent", "arm": "B3", "split": "calib", "question_ids": ["1", "2"]}, slm_calls)
+    j8_path = j8.run([loadtest("lt-4", 4, 60, 5.0), loadtest("lt-8", 8, 80, 12.0), loadtest("lt-c0", 8, 70, 10.0, "c0"),
+                      loadtest("lt-c1", 8, 90, 9.0, "c1")], config, slo_from="agent-B0-calib")
     j7_path, allocation = j7.run(str(centroids), str(adapters), {"cheap_alt": ("replay-cheap", "eval-cheap"),
                                                                 "slm": ("replay-b4", "eval-b4")},
                                  "eval-t", str(j8_path), str(j6_path), config, teacher_self_replay="replay-self")
 
-    slm_calls = [call("agent-B3", q, "select_tables", parsed={}, role="slm", engine="slm:qwen3-8b", model="qwen3-8b",
-                      use=usage(1000, 0, 10)) for q in ("1", "2")]
-    write_run("agent-B3", {"type": "agent", "arm": "B3", "split": "calib", "question_ids": ["1", "2"]}, slm_calls)
     write_run("eval-B3", {"type": "eval", "source_run_id": "agent-B3", "status": None},
               files={"results.jsonl": [{"question_id": "1", "correct": True}, {"question_id": "2", "correct": False}]})
     results = {"j6": j6_path, "j7": j7_path, "j8": j8_path, "cost": j3.run("agent-B3", "eval-B3", str(j8_path), config),
@@ -143,7 +149,8 @@ def test_a_result_edited_in_place_is_listed_and_the_command_fails(world, capsys)
 def forge(world):
     """A well-formed J8 result, its sha256 naming its directory, that halves the SLM's cost."""
     genuine = read_result(world["results"]["j8"], "J8")
-    cheaper = {**genuine["result"], "cost_per_request": {u: c / 2 for u, c in genuine["result"]["cost_per_request"].items()}}
+    cheaper = {**genuine["result"], "engines": {e: {**found, "cost_per_request": {u: c / 2 for u, c in found["cost_per_request"].items()}}
+                                                for e, found in genuine["result"]["engines"].items()}}
     return write_result("J8", genuine["reads"], cheaper)
 
 

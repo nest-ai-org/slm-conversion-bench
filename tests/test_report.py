@@ -401,7 +401,10 @@ def test_the_steps_table_reads_the_judgments():
                                "clusters": {"c0": {"cost_dependent": True}, "c1": {"cost_dependent": False}}}
     s6 = {r["step"].split(" ")[0]: r for r in report.steps(data)}["S6"]["did"]
     assert s6 == ("allocation: c0 → slm, c1 → production_llm; 1 chosen on the SLM cost extrapolated from "
-                  "per-adapter load tests alone (c0)")
+                  "per-cluster load tests alone (c0)")
+    data["judgments"]["j7"]["slm_outside_slo"] = ["slm:q+lora:c1"]
+    s6 = {r["step"].split(" ")[0]: r for r in report.steps(data)}["S6"]["did"]
+    assert s6.endswith("(c0); adapters with no load level within the SLO, never allocated: slm:q+lora:c1")
 
 
 RATIOS = {"20%": ratio(10, 8, 12), "50%": ratio(25, 20, 30), "100%": ratio(50, 40, 60)}
@@ -410,9 +413,9 @@ RATIOS = {"20%": ratio(10, 8, 12), "50%": ratio(25, 20, 30), "100%": ratio(50, 4
 def test_cost_verdicts_carry_their_labels_and_an_upper_bound_is_inconclusive():
     costs = {"B0": {"": 1.0}, "B4": {"20%": 0.1, "100%": 0.02}, "B5": {"20%": 0.05, "100%": 0.01}}
     data = data_with(j4_results(), costs, ratios=RATIOS)
-    data["arms"]["B5"]["slm_cost_basis"] = "extrapolated from per-adapter load tests"
+    data["arms"]["B5"]["slm_cost_basis"] = "extrapolated from per-cluster load tests"
     assert row(report.claims_map(data), "V3")["verdict"] == \
-        "meets the paper's 3× bar (even at 20% utilization) [costs: extrapolated from per-adapter load tests (B5)]"
+        "meets the paper's 3× bar (even at 20% utilization) [costs: extrapolated from per-cluster load tests (B5)]"
     assert "delta_pp" not in data  # every test carries its own margin
     data["arms"]["B0"].update(upper_bound=True, cache_not_reported=7)
     v3 = row(report.claims_map(data), "V3")["verdict"]
@@ -421,6 +424,36 @@ def test_cost_verdicts_carry_their_labels_and_an_upper_bound_is_inconclusive():
     assert row(report.claims_map(data), "A6")["verdict"].startswith("inconclusive (rests on an upper-bound cost)")
     data["arms"]["B5"].update(lower_bound=True, failed_unbilled=3)
     assert "lower bound (3 failed calls of B5 unpriced)" in row(report.claims_map(data), "A6")["verdict"]
+
+
+def test_an_slm_outside_the_slo_has_no_cost_and_the_cost_rows_say_so():
+    """J8 found no load level of an adapter within the SLO: every SLM arm whose calls ran on it has no cost
+    (J3), is left out of every cost comparison, and a cost row with no priced SLM arm is not testable at
+    the API's latency, naming the engine: a result, not missing data."""
+    unpriced = {"20%": None, "50%": None, "100%": None}
+    data = data_with(j4_results(), {"B0": {"": 1.0}, "B1": {"": 0.5}, "B4": unpriced, "B5": unpriced})
+    for arm in ("B4", "B5"):
+        data["arms"][arm]["slm_outside_slo"] = ["slm:q+lora:c1"]
+    rows = report.claims_map(data)
+    said = "not testable at the API's latency (the SLM sustains no load level within the p95 SLO on slm:q+lora:c1)"
+    for claim in ("V3", "A6", "AV2"):
+        assert row(rows, claim)["verdict"].startswith(said), claim
+    assert "no cost within the SLO: slm:q+lora:c1 sustain no load level within the p95 (B4)" in row(rows, "V3")["verdict"]
+    # B5 kept c1 off the SLM, so it is priced: V3 reads on it, B4 is left out (and its label stays)
+    data["arms"]["B5"].update(cost_per_correct={"20%": 0.1, "50%": 0.05, "100%": 0.02}, slm_outside_slo=[])
+    data["cost_ratios"] = {u: ratio(10, 8, 12, slm="B5") for u in ("20%", "50%", "100%")}
+    assert row(report.claims_map(data), "V3")["verdict"].startswith("meets the paper's 3× bar")
+
+
+def test_the_cost_ratio_leaves_out_an_slm_arm_with_no_cost():
+    data = data_with(j4_results(), {"B0": {"": 1.0}, "B4": {"20%": None}, "B5": {"20%": 0.1}})
+    data["utilizations"] = ["20%"]
+    questions = [str(q) for q in range(20)]
+    correct = {arm: {q: True for q in questions} for arm in ("B0", "B4", "B5")}
+    by_question = {"B0": {q: {"standard": 1.0} for q in questions}, "B4": {q: {"standard@20%": None} for q in questions},
+                   "B5": {q: {"standard@20%": 0.1} for q in questions}}
+    found = report.cost_ratios(data, by_question, correct, 1, 50)["20%"]
+    assert (found["base"], found["slm"]) == ("B0", "B5") and found["ratio"] == pytest.approx(10.0)
 
 
 def test_several_test_runs_of_one_configuration_get_no_verdict():
@@ -795,13 +828,26 @@ def pipeline(tmp_path, monkeypatch):
                                                    "adapters": {c: {"served_name": f"qwen3-8b-{c}", "sha256": "e" * 64}
                                                                 for c in payload["clusters"]}})
     assigned = lambda c: clusters.assign(c["prompt_messages"], payload)  # noqa: E731
-    # load test and S6 on calib
+    lora = lambda cluster: f"slm:qwen3-8b+lora:qwen3-8b-{cluster}"  # noqa: E731  # the router: each cluster to its adapter
+
+    def routed(source, run_id, quality):
+        """`source` replayed as B4 routes it: each call to the adapter of the cluster it is assigned."""
+        return [{**c, "engine": lora(c["cluster"])} for c in replay(source, run_id, "slm:qwen3-8b+lora:x", quality,
+                                                                    cluster_of=assigned)]
+    b4_calib = routed(calib, "replay-B4-calib", 0.99)
+    run("replay-B4-calib", {"type": "replay", "source_run_id": "agent-B0-calib", "arm": "B4", "split": "calib",
+                            "facts": {"choice": choice.parent.name, "centroids": centroids_sha, "adapters": adapters.parent.name}}, b4_calib)
+    b3_calib = replay(calib, "agent-B3-calib", "slm:qwen3-8b", 0.6)  # B3 on calib: the base's traffic
+    run("agent-B3-calib", {"type": "agent", "arm": "B3", "split": "calib", "question_ids": CALIB_IDS}, b3_calib)
+    # load test and S6 on calib: the base on B3's calls, each adapter on its cluster's calls of B4
     loadtests = []
-    for engine, slug in (("slm:qwen3-8b", "base"), ("slm:qwen3-8b+lora:c", "lora-c")):  # B3's base, B4/B5's adapter
+    swept = sorted({c["cluster"] for c in b4_calib})
+    for engine, slug, cluster in [("slm:qwen3-8b", "base", None)] + [(lora(c), f"lora-{c}", c) for c in swept]:
         for concurrency, p95, rps in ((1, 300, 3.0), (8, 800, 12.0), (32, 2500, 20.0)):
             run_id = f"loadtest-{slug}-{concurrency}"
             write_run(run_id, {"type": "loadtest", "engine": engine, "gpu": "L4", "concurrency": concurrency,
-                               "prefix_cache": True, "sweep_id": f"sweep-{slug}"},
+                               "prefix_cache": True, "sweep_id": f"sweep-{slug}", "cluster": cluster,
+                               "source_run_id": "replay-B4-calib" if cluster else "agent-B3-calib"},
                       files={"profile_export_aiperf.json": {"request_latency": {"unit": "ms", "p95": p95},
                                                              "request_throughput": {"unit": "requests/sec", "avg": rps}}})
             loadtests.append(run_id)
@@ -809,9 +855,6 @@ def pipeline(tmp_path, monkeypatch):
     run("agent-B0-slo", {"type": "agent", "arm": "B0", "split": "calib"},
         [call("agent-B0-slo", "1", "select_tables", latency_ms=5000)])
     j8_path = j8.run(loadtests, config, slo_from="agent-B0-slo")
-    b4_calib = replay(calib, "replay-B4-calib", "slm:qwen3-8b+lora:c", 0.99, cluster_of=assigned)
-    run("replay-B4-calib", {"type": "replay", "source_run_id": "agent-B0-calib", "arm": "B4", "split": "calib",
-                            "facts": {"choice": choice.parent.name, "centroids": centroids_sha, "adapters": adapters.parent.name}}, b4_calib)
     per_call_eval("eval-B4-calib", "replay-B4-calib", b4_calib, teacher_ok)
     cheap_calib = replay(calib, "replay-cheap-calib", "cheap_alt", 0.8)
     run("replay-cheap-calib", {"type": "replay", "source_run_id": "agent-B0-calib", "engine": "cheap_alt", "split": "calib"}, cheap_calib)
@@ -835,15 +878,16 @@ def pipeline(tmp_path, monkeypatch):
                   "B2-production": [c for c in teacher("agent-B2-production-test", "test", TEST_IDS) if c["call_site"] == "generate_candidate"],
                   "B2-cheap": [c for c in replay(b0, "agent-B2-cheap-test", "cheap_alt", 0.7) if c["call_site"] == "generate_candidate"],
                   "B3": replay(b0, "agent-B3-test", "slm:qwen3-8b", 0.6),
-                  "B4": replay(b0, "agent-B4-test", "slm:qwen3-8b+lora:c", 0.99, cluster_of=assigned)}
+                  "B4": routed(b0, "agent-B4-test", 0.99)}
+    assert {c["cluster"] for c in arms_calls["B4"]} <= set(swept)  # every adapter B4 used on test was load-tested
     b5 = []
     for c in b0:
         engine = allocated.get(assigned(c), "production_llm")
         if engine == "production_llm":
             b5.append({**c, "run_id": "agent-B5-test", "cluster": assigned(c)})
         else:
-            b5 += replay([c], "agent-B5-test", "slm:qwen3-8b+lora:c" if engine == "slm" else "cheap_alt", 1.0,
-                         cluster_of=assigned)
+            b5 += routed([c], "agent-B5-test", 1.0) if engine == "slm" else replay([c], "agent-B5-test", "cheap_alt", 1.0,
+                                                                                    cluster_of=assigned)
     arms_calls["B5"] = b5
     plan = {"split": "test", "arms": {}, "format": {}, "pilot": {}, "b1k": b1k_choice(config["arms"]["B1"]["few_shot"]["k"])}
     b0_ok = {q: unit("B0", q) < 0.8 for q in TEST_IDS + CALIB_IDS}
@@ -875,7 +919,7 @@ def pipeline(tmp_path, monkeypatch):
             reads, result = j2.judge_run(run_id)
             plan["format"][arm] = relative(write_result("J2", reads, result))
     # the per-call-site evaluation on the test inputs: B0's invocations replayed as B4
-    b4_replay = replay(b0, "replay-B4-test", "slm:qwen3-8b+lora:c", 0.97, cluster_of=assigned)
+    b4_replay = routed(b0, "replay-B4-test", 0.97)
     run("replay-B4-test", {"type": "replay", "source_run_id": "agent-B0-test", "arm": "B4", "split": "test"}, b4_replay)
     per_call_eval("eval-B0-test-per-call", "agent-B0-test", b0, gold_correct("teacher-test", 0.9), prereg_hash=prereg_hash)
     per_call_eval("eval-B4-test-per-call", "replay-B4-test", b4_replay, gold_correct("teacher-test", 0.9),
@@ -1024,9 +1068,9 @@ def test_report_end_to_end_on_a_fake_execution(pipeline):
     assert [r["run_id"] for r in data["registry"]["runs"]] == sorted(f"agent-{arm}-test" for arm in QUALITY) + ["replay-B4-test"]
     assert data["arms"]["B5"]["replaceable_fraction"] is not None
     assert [data["arms"][a]["slm_cost_basis"] for a in ("B3", "B4", "B5")] == [
-        "measured", "extrapolated from per-adapter load tests", "extrapolated from per-adapter load tests"]
+        "measured", "extrapolated from per-cluster load tests", "extrapolated from per-cluster load tests"]
     b4_row = next(line for line in markdown.splitlines() if line.startswith("| B4 |"))
-    assert b4_row.endswith("| measured; extrapolated from per-adapter load tests (B4) |")  # the arm table's labels
+    assert b4_row.endswith("| measured; extrapolated from per-cluster load tests (B4) |")  # the arm table's labels
     j5 = read_result(pipeline["j5"], "J5")["result"]
     assert f"ARI {j5['ari_call_sites']:.3f}" in markdown
     svg = ET.fromstring((out / "ex_cost.svg").read_text())
@@ -1080,7 +1124,7 @@ def test_generation_and_repair_get_their_own_tests_with_the_pilot_restricted(pip
     a4 = next(r for r in data["map"] if r["claim"].startswith("A4"))
     assert a4["result"].endswith(f"B5 against B0: {report.outcome(data['tests']['B0|B5'])}")
     a6 = next(r for r in data["map"] if r["claim"].startswith("A6"))
-    assert "[costs: extrapolated from per-adapter load tests (B5)]" in a6["verdict"]  # B5's SLM cost
+    assert "[costs: extrapolated from per-cluster load tests (B5)]" in a6["verdict"]  # B5's SLM cost
 
 
 def test_the_report_refuses_prices_of_different_dates_and_mismatched_results(pipeline):
@@ -1233,7 +1277,7 @@ def test_the_report_refuses_a_cost_that_cannot_say_what_it_is_or_used_another_lo
     pipeline["plan"].write_text(yaml.safe_dump(changed))
     with pytest.raises(JudgmentError, match="records no upper_bound, cache_not_reported"):
         report.run(str(pipeline["plan"]), pipeline["config"], ex_table, ex_summary, noninferiority, pilot_ids=PILOT)
-    only_adapter = [f"loadtest-lora-c-{c}" for c in (1, 8, 32)]
+    only_adapter = sorted(str(p.parent.name) for p in paths.RUNS.glob("loadtest-lora-*/manifest.json"))
     other = relative(j8.run(only_adapter, pipeline["config"], slo_from="agent-B0-slo"))
     b4 = read_result(plan["arms"]["B4"]["cost"], "J3")
     from bench.judge import j3

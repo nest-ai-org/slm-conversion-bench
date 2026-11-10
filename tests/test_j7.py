@@ -44,6 +44,23 @@ def test_cheapest_passing_engine_else_the_next_else_production():
     assert j7.allocate(["c0"], ev, costs, noninferiority, SETTINGS, BARS)["c0"]["engine"] == "cheap_alt"
 
 
+def test_an_slm_outside_the_slo_never_passes_whatever_its_quality():
+    """J8 found no load level of the cluster's adapter within the SLO: it has no cost, so it never passes,
+    and the verdict says why; the next engine that passes is chosen."""
+    ev = {"slm": {"c0": evidence(agreement(0.99)), "c1": evidence(agreement(0.99))},
+          "cheap_alt": {"c0": evidence(agreement(0.99)), "c1": evidence(agreement(0.50))}}
+    out = j7.allocate(["c0", "c1"], ev, {c: {"slm": None, "cheap_alt": 2.0} for c in ("c0", "c1")},
+                      noninferiority, SETTINGS, BARS)
+    assert (out["c0"]["engine"], out["c1"]["engine"]) == ("cheap_alt", "production_llm")
+    slm = out["c0"]["evidence"]["slm"]
+    assert slm["passes"] is False and slm["within_slo"] is False and slm["why"] == j7.SLO_MISS
+    assert slm["agreement"]["passes"] is True  # its quality is still reported
+    assert out["c0"]["order"] == ["cheap_alt"] and out["c0"]["costs"] == {"slm": None, "cheap_alt": 2.0}
+    worse = {"slm": {"c0": evidence(agreement(0.5))}, "cheap_alt": {}}
+    why = j7.allocate(["c0"], worse, {"c0": {"slm": None}}, noninferiority, SETTINGS, BARS)["c0"]["evidence"]["slm"]["why"]
+    assert why == "agreement: below the bar, min(thresholds.concordance_min, A_tt − slack); " + j7.SLO_MISS
+
+
 def test_gold_clusters_need_non_inferiority_at_the_selection_margin():
     teacher_ok = {str(q): q % 10 != 0 for q in range(400)}
     same = dict(teacher_ok)
@@ -164,6 +181,16 @@ def cluster_of(c):
     return "c0" if c["call_site"] in GOLD_SITES else "c1"
 
 
+SLM_COST = {"20%": 0.0001, "50%": 0.00004, "100%": 0.00002}
+
+
+def j8_result(costs, outside=()):
+    """A J8 result with each cluster's adapter load-tested on that cluster ({cluster: cost per request})."""
+    return write_result("J8", {}, {"engine": "slm:qwen3-8b", "outside_slo": sorted(outside), "engines": {
+        f"slm:qwen3-8b+lora:qwen3-8b-{c}": {"cluster": c, "cost_per_request": cost} for c, cost in costs.items()},
+        "combined": {"rule": "r", "engines": [f"slm:qwen3-8b+lora:qwen3-8b-{c}" for c in sorted(costs)]}})
+
+
 def allocation_world(tmp_path, monkeypatch):
     config_path, config = repo(tmp_path, monkeypatch, {
         "prices": {"as_of": "2026-09-30", "table": {"engine-model": {"provider": "provider-x", "input_per_mtok": 0.5, "cached_input_per_mtok": 0.05,
@@ -179,7 +206,9 @@ def allocation_world(tmp_path, monkeypatch):
     write_run("agent-B0-calib", {"type": "agent", "arm": "B0", "split": "calib"}, t)
     teacher_ok = gold_correct("t", 0.9)
     per_call_eval("eval-t", "agent-B0-calib", t, teacher_ok)
-    b4 = replay(t, "replay-b4", "slm:qwen3-8b+lora:x", 1.0, cluster_of=cluster_of)
+    # the router sends each cluster's calls to that cluster's adapter
+    b4 = [{**c, "engine": f"slm:qwen3-8b+lora:qwen3-8b-{c['cluster']}"}
+          for c in replay(t, "replay-b4", "slm:qwen3-8b+lora:x", 1.0, cluster_of=cluster_of)]
     write_run("replay-b4", {"type": "replay", "source_run_id": "agent-B0-calib", "arm": "B4", "split": "calib",
                             "facts": {"choice": choice.parent.name, "centroids": centroids.parent.name,
                                       "adapters": adapters.parent.name}}, b4)
@@ -187,7 +216,7 @@ def allocation_world(tmp_path, monkeypatch):
     cheap = replay(t, "replay-cheap", "cheap_alt", 0.9)
     write_run("replay-cheap", {"type": "replay", "source_run_id": "agent-B0-calib", "engine": "cheap_alt", "split": "calib"}, cheap)
     per_call_eval("eval-cheap", "replay-cheap", cheap, teacher_ok)  # the teacher's EX exactly
-    j8 = write_result("J8", {}, {"engine": "slm:qwen3-8b", "cost_per_request": {"20%": 0.0001, "50%": 0.00004, "100%": 0.00002}})
+    j8 = j8_result({"c0": SLM_COST, "c1": SLM_COST})
     # the pilot: S4's zero-shot replay of the chosen candidate, before any adapter
     zeroshot = replay(t, "zeroshot-qwen", "slm:qwen3-8b", 0.9)
     write_run("zeroshot-qwen", {"type": "replay", "source_run_id": "agent-B0-calib", "engine": "slm:qwen3-8b", "split": "calib"}, zeroshot)
@@ -231,13 +260,34 @@ def test_run_refuses_mismatched_facts_and_missing_settings(tmp_path, monkeypatch
     with pytest.raises(JudgmentError, match="does not record"):
         run_j7(world)
     manifest_path.write_text(__import__("json").dumps(routed))
-    other_j8 = write_result("J8", {}, {"engine": "slm:granite-4.2-8b", "cost_per_request": {"20%": 0.1}})
+    other_j8 = write_result("J8", {}, {"engine": "slm:granite-4.2-8b", "engines": {}})
     with pytest.raises(JudgmentError, match="not the base of these adapters"):
         run_j7((config, centroids, choice, adapters, replays, other_j8, j6))
+    with pytest.raises(JudgmentError, match="did not measure slm:qwen3-8b\\+lora:qwen3-8b-c1, the adapter of cluster c1"):
+        run_j7((config, centroids, choice, adapters, replays, j8_result({"c0": SLM_COST}), j6))
+    swapped = write_result("J8", {}, {"engine": "slm:qwen3-8b", "engines": {
+        f"slm:qwen3-8b+lora:qwen3-8b-{c}": {"cluster": other, "cost_per_request": SLM_COST} for c, other in (("c0", "c1"), ("c1", "c0"))}})
+    with pytest.raises(JudgmentError, match="its sweep replayed cluster 'c[01]': an adapter is priced on its own cluster's load test"):
+        run_j7((config, centroids, choice, adapters, replays, swapped, j6))
     config["allocation"]["min_calls"] = None
     with pytest.raises(JudgmentError, match="min_calls"):
         run_j7(world)
     assert not (paths.ROOT / "judgments" / "J7").exists()
+
+
+def test_each_cluster_is_priced_at_its_own_adapters_sweep_and_one_outside_the_slo_is_not_allocated(tmp_path, monkeypatch):
+    world = config, centroids, choice, adapters, replays, _, j6 = allocation_world(tmp_path, monkeypatch)
+    dear = {"20%": 0.0003, "50%": 0.00012, "100%": 0.00006}
+    priced = read_result(run_j7((*world[:5], j8_result({"c0": SLM_COST, "c1": dear}), j6))[0], "J7")["result"]
+    assert priced["clusters"]["c1"]["costs"]["slm"] == pytest.approx(0.0003)  # c1's own adapter, not the cheaper c0's
+    assert priced["slm_cost_basis"] == "extrapolated from per-cluster load tests" and priced["slm_outside_slo"] == []
+    slow = j8_result({"c0": SLM_COST, "c1": dict.fromkeys(SLM_COST)}, outside=["slm:qwen3-8b+lora:qwen3-8b-c1"])
+    result = read_result(run_j7((*world[:5], slow, j6))[0], "J7")["result"]
+    # the SLM agrees always on c1, and was chosen there; outside the SLO it is not, and cheap_alt agrees too
+    # rarely: c1 stays with the production LLM
+    assert result["allocation"] == {"c0": "cheap_alt", "c1": "production_llm"}
+    assert result["clusters"]["c1"]["evidence"]["slm"]["why"] == j7.SLO_MISS
+    assert result["slm_outside_slo"] == ["slm:qwen3-8b+lora:qwen3-8b-c1"]
 
 
 def test_j7_refuses_without_the_teachers_self_replay(tmp_path, monkeypatch):

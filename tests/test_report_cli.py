@@ -7,8 +7,11 @@ from fixtures.fake import call, repo, write_run
 
 
 def loadtest(run_id, concurrency, p95_ms, rps):
+    """One level of the base's sweep, on its traffic: B3 on calib."""
+    write_run("agent-B3-calib", {"type": "agent", "arm": "B3", "split": "calib"},
+              [call("agent-B3-calib", "1", "select_tables", role="slm", engine="slm:qwen3-8b", model="m")])
     write_run(run_id, {"type": "loadtest", "engine": "slm:qwen3-8b", "gpu": "L4", "concurrency": concurrency,
-                       "prefix_cache": True, "sweep_id": "sweep-1"},
+                       "prefix_cache": True, "sweep_id": "sweep-1", "cluster": None, "source_run_id": "agent-B3-calib"},
               files={"profile_export_aiperf.json": {"request_latency": {"unit": "ms", "p95": p95_ms},
                                                     "request_throughput": {"unit": "requests/sec", "avg": rps}}})
     return run_id

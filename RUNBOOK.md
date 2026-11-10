@@ -476,19 +476,34 @@ At the end of the day, check the console's Pods page, and the network volume if 
 ### 10. The load test and the SLM's cost
 
 ```sh
-bench loadtest --engine slm:<candidate> --source <B0 calib> --on modal
-bench loadtest --engine slm:<candidate>+lora:<served name> --source <B0 calib> --on modal
+bench run --arm B4 --split calib --workers 8
+bench loadtest --engine slm:<candidate> --source <B3 pilot> --on modal
+bench loadtest --engine slm:<candidate>+lora:<served name of cN> --cluster cN --source <B4 calib> --on modal
 bench judge j8 --loadtest <run> --loadtest <run> --slo-from <B0 calib>
 ```
 
 - On RunPod (the section after step 9): `--on runpod` instead of `--on modal`, with the candidate up.
-- The first load test is the base (B3's engine); the second runs once per adapter.
+- **B4 end to end on calib** is the adapters' traffic as the router sends it, and K3's acceptance
+  end to end: the agent runs with every call routed to its cluster's adapter. Its `calls.jsonl`
+  records each call's `cluster` (the router's assignment) and `engine` (that cluster's adapter).
+  If it cannot run, B4's replay of B0 on calib (`bench replay <B0 calib> --arm B4`, step 11) is the
+  documented alternative source: it records the same two fields.
+- The first load test is the base (B3's engine), on every call of B3's pilot execution on calib. The
+  second runs once per adapter, each on **its own cluster's calls** of B4 on calib (`--cluster`):
+  the source's calls of that cluster, every one of which must have gone to that adapter (the load test
+  refuses otherwise). J8 checks the same: an adapter's sweep replays B4 on calib, the base's B3 on calib.
+- **No call is replayed twice in a sweep.** A cluster with fewer calls than the warm-up and the
+  levels need is refused (`loadtest.short_source: refuse`), or every level's count is scaled down by
+  one factor and a level left with fewer calls than its concurrency is skipped (`reduce`); the
+  manifests record it. Before the load test, count each cluster's calls in the source
+  (`calls.jsonl`, by `cluster`).
 - Each `bench loadtest` writes one run per concurrency level. J8 takes every run of every engine,
   each as a `--loadtest`.
-- J3 prices an arm only with engines J8 measured, and J8 refuses any `--slo-from` other than
-  `cost.slo_from`.
-- J8 stops if one engine has no load level within the SLO. That is a result: the SLM does not meet
-  the latency of the API it replaces.
+- J3 prices each SLM call at its own engine's sweep (an adapter's: its cluster's), and J8 refuses
+  any `--slo-from` other than `cost.slo_from`.
+- An engine with no load level within the SLO is a result, not a stop: J8 records it in
+  `outside_slo` (that adapter does not meet the latency of the API it replaces), J7 does not allocate
+  its cluster to it, and an arm whose calls ran on it has no cost within the SLO (the report says so).
 
 ### 11. S6: the allocation
 

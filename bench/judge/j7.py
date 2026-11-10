@@ -24,9 +24,11 @@ C1, never recomputed: it is the one B5 will make. The cheap_alt replay is groupe
 assignment, invocation by invocation.
 
 **Cheapest**, per cluster: the mean cost per invocation on that cluster's calib calls, retries
-included: J3's `standard` price for cheap_alt; J8's cost per request for the SLM, at the lowest
-utilization of `cost.utilizations` (the most expensive SLM, so the SLM is preferred only when it is
-cheaper even there).
+included: J3's `standard` price for cheap_alt; for the SLM, J8's cost per request **of the cluster's
+own adapter**, load-tested on that cluster's calls, at the lowest utilization of `cost.utilizations`
+(the most expensive SLM, so the SLM is preferred only when it is cheaper even there). An adapter with no
+load level within the SLO (J8's `outside_slo`) has no cost: it does not sustain the API's latency, so it
+does not pass on that cluster, whatever its quality, and the verdict says so.
 """
 import hashlib
 from fractions import Fraction
@@ -105,25 +107,35 @@ def passes(entry: Optional[Dict[str, Any]], noninferiority: NonInferiority, sett
     return verdict
 
 
-def allocate(clusters: List[str], evidence: Dict[str, Dict[str, Dict[str, Any]]], costs: Dict[str, Dict[str, float]],
+SLO_MISS = "slo: no load level of the adapter's sweep keeps p95 within the SLO (J8): it does not sustain the API's latency"
+
+
+def allocate(clusters: List[str], evidence: Dict[str, Dict[str, Dict[str, Any]]], costs: Dict[str, Dict[str, Optional[float]]],
              noninferiority: NonInferiority, settings: Dict[str, Any],
              bars: Dict[str, Dict[str, Optional[Fraction]]]) -> Dict[str, Dict[str, Any]]:
     """{cluster: {"engine", "order", "evidence", ...}}; `evidence` is {engine: J2 compare by cluster},
-    `costs` is {cluster: {engine: mean cost per invocation}}, `bars` is {engine: {cluster: agreement
-    bar}} (an engine's replay may cover its own call sites). When more than one engine passes, the
-    choice rests on the cost order alone (`cost_dependent`), and the SLM's cost is extrapolated from
-    per-adapter load tests: the ratio between the two says how much."""
+    `costs` is {cluster: {engine: mean cost per invocation, None when the engine has no cost within the
+    SLO}}, `bars` is {engine: {cluster: agreement bar}} (an engine's replay may cover its own call sites).
+    An engine with no cost never passes. When more than one engine passes, the choice rests on the cost
+    order alone (`cost_dependent`), and the SLM's cost is extrapolated from per-cluster load tests: the
+    ratio between the two says how much."""
     out = {}
     for cluster in sorted(clusters):
-        order = sorted(costs.get(cluster, {}), key=lambda e: (costs[cluster][e], e))
+        priced = {engine: cost for engine, cost in costs.get(cluster, {}).items() if cost is not None}
+        order = sorted(priced, key=lambda e: (priced[e], e))
         verdicts = {engine: passes(evidence[engine].get(cluster), noninferiority, settings, bars[engine].get(cluster))
                     for engine in ENGINES}
+        for engine in ENGINES:
+            if engine in costs.get(cluster, {}) and costs[cluster][engine] is None:
+                found = verdicts[engine]
+                why = [] if found["why"] in ("passes", "no calib call in this cluster") else [found["why"]]
+                verdicts[engine] = {**found, "passes": False, "within_slo": False, "why": "; ".join(why + [SLO_MISS])}
         passing = [engine for engine in order if verdicts[engine]["passes"]]
         chosen = passing[0] if passing else "production_llm"
         out[cluster] = {"engine": chosen, "order": order, "costs": costs.get(cluster, {}),
                         "cost_dependent": len(passing) > 1,
-                        "cost_ratio": costs[cluster][passing[1]] / costs[cluster][passing[0]]
-                        if len(passing) > 1 and costs[cluster][passing[0]] else None,
+                        "cost_ratio": priced[passing[1]] / priced[passing[0]]
+                        if len(passing) > 1 and priced[passing[0]] else None,
                         "evidence": verdicts}
     return out
 
@@ -141,18 +153,41 @@ def router_clusters(b4_calls: List[dict], clusters: List[str]) -> Dict[Identity,
 
 
 def mean_costs(calls: List[dict], cluster_of: Dict[Identity, str], prices: Dict[str, Any],
-               slm_per_request: Optional[float]) -> Dict[str, float]:
-    by_cluster: Dict[str, List[dict]] = {}
+               slm_per_request: Optional[Dict[str, Optional[float]]]) -> Dict[str, Optional[float]]:
+    """{cluster: mean cost per invocation}: API calls at J3's `standard` price; with `slm_per_request`
+    ({engine: cost per request}), each SLM call at its own engine's, None for a cluster with a call on an
+    engine that has no cost (outside the SLO)."""
+    by_cluster: Dict[str, List[List[dict]]] = {}
     for identity, attempts in invocations(calls).items():
         if identity in cluster_of:
             by_cluster.setdefault(cluster_of[identity], []).append(attempts)
-    out = {}
+    out: Dict[str, Optional[float]] = {}
     for cluster, groups in by_cluster.items():
         flat = [a for attempts in groups for a in attempts]
         if slm_per_request is not None:
-            out[cluster] = slm_per_request * len(flat) / len(groups)
+            each = [slm_per_request[a["engine"]] for a in flat]
+            out[cluster] = None if any(c is None for c in each) else sum(each) / len(groups)
         else:
             out[cluster] = j3.price_calls(flat, prices)["api"]["standard"] / len(groups)
+    return out
+
+
+def adapter_costs(j8: Dict[str, Any], b4_calls: List[dict], cluster_of: Dict[Identity, str], label: str
+                  ) -> Dict[str, Optional[float]]:
+    """{engine: cost per request at `label`} of every SLM engine the B4 replay used, each its own sweep's,
+    which must be of the cluster whose calls that engine served (an adapter's sweep replays its cluster)."""
+    engines = j8.get("engines") or {}
+    out = {}
+    for identity, attempts in invocations(b4_calls).items():
+        for attempt in attempts:
+            engine = attempt["engine"]
+            if engine not in engines:
+                raise JudgmentError(f"the load test did not measure {engine}, the adapter of cluster {cluster_of[identity]}")
+            swept = engines[engine].get("cluster")
+            if swept != cluster_of[identity]:
+                raise JudgmentError(f"{engine} served cluster {cluster_of[identity]}, and its sweep replayed cluster {swept!r}: "
+                                    f"an adapter is priced on its own cluster's load test")
+            out[engine] = engines[engine]["cost_per_request"][label]
     return out
 
 
@@ -216,7 +251,8 @@ def run(centroids_path: str, adapters_path: str, replays: Dict[str, tuple], teac
     recorded = b4.get("facts") or {}
     if (recorded.get("centroids"), recorded.get("adapters")) != (centroids_sha, adapters_sha):
         raise JudgmentError(f"{b4_run} does not record that it was routed with these centroids and adapters")
-    cluster_of = router_clusters(calls_of(b4_run), clusters)
+    b4_calls = calls_of(b4_run)
+    cluster_of = router_clusters(b4_calls, clusters)
     group = lambda identity, attempts: cluster_of.get(identity)  # noqa: E731
 
     j6 = read_result(j6_path, "J6")
@@ -226,6 +262,7 @@ def run(centroids_path: str, adapters_path: str, replays: Dict[str, tuple], teac
     if j8["engine"].split("+lora:")[0] != f"slm:{adapters['slm']}":
         raise JudgmentError(f"the load test measured {j8['engine']!r}, not the base of these adapters, slm:{adapters['slm']}")
     lowest = j3.utilization_label(min(config["cost"]["utilizations"]))
+    slm_costs = adapter_costs(j8, b4_calls, cluster_of, lowest)
     evidence, costs, sites = {}, {}, {}
     reads: Dict[str, Any] = {"teacher_eval": reference(teacher_eval_run_id), "j8": result_reference(j8_path),
                              "j6": result_reference(j6_path), "config": CONFIG_KEYS}
@@ -246,8 +283,7 @@ def run(centroids_path: str, adapters_path: str, replays: Dict[str, tuple], teac
         for (cluster, site), entry in by_site.items():
             if entry["agreement"] and entry["agreement"]["n"]:
                 sites[engine].setdefault(cluster, {})[site] = entry["agreement"]["n"]
-        for cluster, cost in mean_costs(replay, cluster_of, config["prices"],
-                                        j8["cost_per_request"][lowest] if engine == "slm" else None).items():
+        for cluster, cost in mean_costs(replay, cluster_of, config["prices"], slm_costs if engine == "slm" else None).items():
             costs.setdefault(cluster, {})[engine] = cost
         reads[engine] = run_reads
     settings = {"selection_delta_pp": config["thresholds"]["selection_delta_pp"], "seed": config["seeds"]["bootstrap"],
@@ -267,6 +303,7 @@ def run(centroids_path: str, adapters_path: str, replays: Dict[str, tuple], teac
               "teacher_self_agreement": {site: {**found, "bar": float(site_bar[site]) if site in site_bar else None}
                                          for site, found in a_tt.items()},
               "prices": {"as_of": config["prices"].get("as_of"),
-                         "sha256": hashlib.sha256(canonical(config["prices"].get("table") or {})).hexdigest()}, "slm_cost_basis": "extrapolated from per-adapter load tests",
+                         "sha256": hashlib.sha256(canonical(config["prices"].get("table") or {})).hexdigest()}, "slm_cost_basis": "extrapolated from per-cluster load tests",
+              "slm_outside_slo": sorted(j8.get("outside_slo") or []),
               "slm_cost_combined": j8.get("combined"), "settings": settings}
     return write_result(JUDGMENT, reads, result), fact
