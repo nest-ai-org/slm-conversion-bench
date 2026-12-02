@@ -31,7 +31,7 @@ def main(argv=None) -> int:
     group = p.add_mutually_exclusive_group()
     group.add_argument("--ids", nargs="+", help="question ids, all inside the split")
     group.add_argument("--limit", type=int, help="the first N questions of the split, by id")
-    p.add_argument("--engine", choices=("production_llm", "cheap_alt"), help="B2 only: the engine of the single call")
+    p.add_argument("--engine", help="B2 only: the engine of the single call (EXPLORATORY local patch: slm:<candidate>[+lora:<name>] off the test split)")
     p.add_argument("--workers", type=int, default=1,
                    help="answer the questions in this many processes: still one run and one manifest (default 1)")
     p.add_argument("--resume-from", metavar="RUN_ID",

@@ -160,7 +160,8 @@ def _answer_each(hooks, outcome: Dict[str, Dict], stop: Any,
 def _execute_questions(config: Dict[str, Any], arm: str, run_id: str, run_dir: Path,
                        dataset: List[Dict[str, Any]], db_root: Path, outcome: Dict[str, Dict],
                        few_shot: Optional[Dict[str, Dict[str, List]]] = None,
-                       allowed_call_sites: Optional[List[str]] = None, part: str = "", stop: Any = None) -> None:
+                       allowed_call_sites: Optional[List[str]] = None, part: str = "", stop: Any = None,
+                       const_filter: Optional[str] = None) -> None:
     """Run the patched CHESS on each question, one after another; C1 goes to run_dir/calls<part>.jsonl
     (`part` is empty for a run in one process, `.w<k>` for worker k).
 
@@ -171,7 +172,8 @@ def _execute_questions(config: Dict[str, Any], arm: str, run_id: str, run_dir: P
     """
     hooks = _prepare_chess(config, db_root)
     hooks.start_run(run_id, arm, run_dir / f"calls{part}.jsonl", few_shot=few_shot,
-                    allowed_call_sites=allowed_call_sites, stop=stop)
+                    allowed_call_sites=allowed_call_sites, stop=stop,
+                    **({} if const_filter is None else {"const_filter": const_filter}))  # EXPLORATORY local patch
     try:
         from runner.run_manager import RunManager
         RunManager.RESULT_ROOT_PATH = str(run_dir / "chess")
@@ -429,12 +431,54 @@ def check_engines(config: Dict[str, Any], engines: List[str], embeddings: bool =
         hooks.embeddings("context")
 
 
-def _check_arm(config: Dict[str, Any], arm: str) -> Dict[str, str]:
+def _check_arm(config: Dict[str, Any], arm: str, engines: Optional[List[str]] = None) -> Dict[str, str]:
     """Before any work: every engine the arm can route to is buildable, the retrieval embeddings
-    are, and every fact the arm uses is set and consistent. Returns {fact: sha256}."""
+    are, and every fact the arm uses is set and consistent. Returns {fact: sha256}. `engines`: the
+    run's, when they are not all of the arm's (EXPLORATORY local patch: `run_engines`)."""
     from bench.contracts.router import arm_facts, possible_engines
-    check_engines(config, possible_engines(arm, config))
+    check_engines(config, possible_engines(arm, config) if engines is None else engines)
     return {name: sha for name, (_, sha) in arm_facts(arm, config).items()}
+
+
+# ---------------------------------------------------------------- EXPLORATORY: the constant column filter
+# A local patch of a scratch worktree, never merged (bench.agent.hooks, CONST_FILTER_ENV).
+
+def const_filter_for(arm: str, split: str) -> Tuple[Optional[str], Optional[str]]:
+    """(the constant answer, the cluster whose adapter the run does not need) from the environment, or
+    (None, None) when the switch is off. Refused loudly on the test split, on any arm but B5 and for any
+    value but No or Yes: the switch is never silently ignored."""
+    from bench.agent.hooks import CONST_FILTER_ANSWERS, CONST_FILTER_CLUSTER_ENV, CONST_FILTER_ENV
+    answer, cluster = os.environ.get(CONST_FILTER_ENV), os.environ.get(CONST_FILTER_CLUSTER_ENV) or None
+    if not answer:
+        if cluster:
+            raise data.DataError(f"{CONST_FILTER_CLUSTER_ENV} is set without {CONST_FILTER_ENV}")
+        return None, None
+    if split == "test":
+        raise barrier.TestSplitLocked(f"{CONST_FILTER_ENV} is an exploratory control: it is refused on the test split "
+                                      f"(unset it)")
+    if answer not in CONST_FILTER_ANSWERS:
+        raise data.DataError(f"{CONST_FILTER_ENV} is {answer!r}: one of {CONST_FILTER_ANSWERS}")
+    if arm != "B5":
+        raise data.DataError(f"{CONST_FILTER_ENV} is for `bench run --arm B5` only, not {arm} (unset it)")
+    return answer, cluster
+
+
+def run_engines(arm: str, config: Dict[str, Any], const_cluster: Optional[str] = None) -> List[str]:
+    """Every engine the run can need: the arm's (`possible_engines`), without the adapter of `const_cluster`
+    when the constant filter answers that cluster's calls (the column filter's cluster: its adapter is then
+    never called, so it need not be served). Every other engine of the arm stays required."""
+    from bench.contracts.router import arm_facts, possible_engines
+    engines = possible_engines(arm, config)
+    if const_cluster is None:
+        return engines
+    facts = arm_facts(arm, config)
+    adapters, allocation = facts["adapters"][0], facts["allocation"][0]["allocation"]
+    if const_cluster not in adapters["adapters"]:
+        raise data.DataError(f"no cluster {const_cluster!r} among the adapters' ({sorted(adapters['adapters'])})")
+    if allocation.get(const_cluster) != "slm":
+        return engines  # that cluster is not served by an adapter in this allocation: nothing to leave out
+    unneeded = f"slm:{adapters['slm']}+lora:{adapters['adapters'][const_cluster]['served_name']}"
+    return [engine for engine in engines if engine != unneeded]
 
 
 def few_shot_for(config: Dict[str, Any], engines: List[str]) -> Tuple[Optional[Dict], Dict[str, Any]]:
@@ -505,6 +549,10 @@ def open_run(config: Dict[str, Any], config_path: str, run_type: str, label: str
     redacted, no completed run of the same configuration is in the published registry, and the intent
     is committed and published first (a refusal there leaves no run).
     Returns (run_dir, manifest, the call sites a test run may emit or None)."""
+    from bench.agent.hooks import CONST_FILTER_ENV  # EXPLORATORY local patch
+    if os.environ.get(CONST_FILTER_ENV) and (split == "test" or "exploratory_const_filter" not in fields):
+        raise barrier.TestSplitLocked(f"{CONST_FILTER_ENV} is set: it is honoured by `bench run --arm B5` off the test "
+                                      f"split only, and refused everywhere else (unset it)")
     if split == "test":
         registry.check_keys(key_envs)
     test = registry.registered_call_sites() if split == "test" else None
@@ -567,6 +615,7 @@ def run_agent(config_path: str, arm: str, split: str, ids: Optional[List[str]] =
               batch: bool = False, via_claude_code: bool = False, resume_from: Optional[str] = None) -> Path:
     """One agent run. With `resume_from`, a new run that copies what a failed or interrupted run
     answered and answers only the questions left (`bench.agent.resume`)."""
+    const_filter, const_cluster = const_filter_for(arm, split)  # EXPLORATORY local patch: first, before anything
     config = load_config(config_path)
     from bench.agent import hooks
     hooks.configure(config)
@@ -576,6 +625,10 @@ def run_agent(config_path: str, arm: str, split: str, ids: Optional[List[str]] =
         if ids or limit:
             raise data.DataError("--resume-from answers the source run's questions: no --ids or --limit")
         source = resume.load_source(resume_from, split)
+        if source.get("exploratory_const_filter") != (None if const_filter is None else {
+                "answer": const_filter, "unneeded_cluster": const_cluster}):
+            raise data.DataError(f"{resume_from} has exploratory_const_filter {source.get('exploratory_const_filter')!r}: "
+                                 f"a resumed run must be the same run")
         ids = source["question_ids"]
     if workers < 1:
         raise data.DataError("--workers must be at least 1")
@@ -588,7 +641,8 @@ def run_agent(config_path: str, arm: str, split: str, ids: Optional[List[str]] =
         check_batch(config, arm, split, "--via-claude-code")
         claude_code = claude_code_version()
     if arm == "B2":
-        if engine not in SINGLE_CALL_ENGINES:
+        # EXPLORATORY local patch (scratch worktree, never merged): the single call on an SLM engine, off the test split
+        if engine not in SINGLE_CALL_ENGINES and not (split != "test" and str(engine).startswith("slm:")):
             raise data.DataError(f"B2 needs --engine, one of {SINGLE_CALL_ENGINES}")
     elif engine is not None:
         raise data.DataError(f"--engine is for B2; {arm} is routed by the router")
@@ -601,9 +655,9 @@ def run_agent(config_path: str, arm: str, split: str, ids: Optional[List[str]] =
         facts, few_shot = {}, {}
         recorded = {"few_shot": None, "few_shot_k": None, "few_shot_sha256": None}  # B2 gets no prefix
     else:
-        from bench.contracts.router import possible_engines
-        facts = _check_arm(config, arm)
-        few_shot, recorded = few_shot_for(config, possible_engines(arm, config))
+        engines = run_engines(arm, config, const_cluster)  # the arm's; EXPLORATORY: less the constant's adapter
+        facts = _check_arm(config, arm, engines)
+        few_shot, recorded = few_shot_for(config, engines)
     for db_id in databases:
         data.check_database(config, db_id)
     if arm != "B2":
@@ -614,10 +668,13 @@ def run_agent(config_path: str, arm: str, split: str, ids: Optional[List[str]] =
               "via_claude_code": claude_code}  # the CLI's version, or null: the Messages API
     if arm == "B2":
         fields.update({"mode": "single_call", "engine": engine})
+    if const_filter is not None:  # EXPLORATORY local patch: only then, so every other manifest is unchanged
+        fields["exploratory_const_filter"] = {"answer": const_filter, "unneeded_cluster": const_cluster}
+        fields["engines_required"] = engines
     if arm == "B2":
         key_envs = used_key_envs(config, [engine], retrieval=False)
     else:
-        key_envs = used_key_envs(config, possible_engines(arm, config), retrieval=True)
+        key_envs = used_key_envs(config, engines, retrieval=True)
     if source is not None:
         resume.check_same(source, {
             "arm": arm, "split": split, "engine": fields.get("engine"), "mode": fields.get("mode"),
@@ -629,8 +686,8 @@ def run_agent(config_path: str, arm: str, split: str, ids: Optional[List[str]] =
                                  f"Claude Code: a resumed run must be the same run")
         complete = resume.complete_questions(source)
         source_calls = resume.read_calls_of(source)  # before the run exists: an invalid source leaves none
-    run_dir, manifest, allowed = open_run(config, config_path, "agent", f"B2-{engine}" if arm == "B2" else arm,
-                                          split, fields, key_envs)
+    label = f"B2-{engine}" if arm == "B2" else arm if const_filter is None else f"{arm}-const{const_filter}"
+    run_dir, manifest, allowed = open_run(config, config_path, "agent", label, split, fields, key_envs)
     outcome = new_outcome()
     remaining = selected
     if source is not None:
@@ -653,6 +710,8 @@ def run_agent(config_path: str, arm: str, split: str, ids: Optional[List[str]] =
             execute, kwargs = _execute_single_call, {**kwargs, "engine": engine}
         else:
             execute, kwargs = _execute_questions, {**kwargs, "arm": arm, "few_shot": few_shot}
+            if const_filter is not None:  # EXPLORATORY local patch
+                kwargs["const_filter"] = const_filter
         if not dataset:  # a resumed run whose source had answered every question: nothing to answer
             pass
         elif workers == 1:
