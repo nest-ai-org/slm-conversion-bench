@@ -87,7 +87,7 @@ def price_calls(calls: List[dict], prices: Dict[str, Any],
         counts["calls"] += 1
         use = call["usage"]
         if use["source"] == "missing":
-            if call["response_text"] is not None:
+            if call["response_text"] is not None and not (call["response_text"] == "" and call.get("error")):
                 raise JudgmentError(f"call {call['call_id']} has a response but no usage: it cannot be priced")
             counts["failed_unbilled"] += 1
             continue
